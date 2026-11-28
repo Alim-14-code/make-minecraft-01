@@ -1,278 +1,295 @@
-// The isle itself: a block grid, the gems hidden in it, and the erosion that takes its rim apart.
-//
-// The world owns three things the rest of the game asks about:
-//   - what is at a tile (get/set/isSolid) and how mining changes it,
-//   - where the player can stand when the run starts,
-//   - the rim schedule: which column is being eaten on each side, which cells have begun to crack,
-//     and which have dropped into the void. update() advances those cracks and reports events so the
-//     game can play a sound and throw debris.
+// The isle: a grid of blocks with a shrinking rim. Generation, mining, building and the
+// erosion that walks inward from the silhouette all live here.
+
 import {
-  AIR,
-  BLOCKS,
-  CRYSTAL,
-  DIRT,
-  GEMS,
-  GRASS,
-  LEAVES,
-  PLAYER,
-  RIM,
-  SAND,
-  STONE,
-  WOOD,
-  WORLD,
+  AIR, GRASS, DIRT, STONE, WOOD, LEAVES, CRYSTAL, SAND,
+  WORLD_W, WORLD_H, SURFACE_Y, EROSION,
 } from './config.js';
+import { makeRng, fbm1, clamp } from './random.js';
 
-/** The column height profile: a gentle rolling plateau, deepest in the middle. */
-function surfaceAt(x) {
-  const rolling = Math.sin(x * 0.31 + 0.7) * 1.5 + Math.sin(x * 0.77 + 2.1) * 0.9;
-  return Math.max(6, Math.min(11, Math.round(WORLD.surface + rolling)));
-}
-
-/** The isle tapers underneath: shallow at the rim, a deep keel at the centre. */
-function bottomAt(x, top) {
-  const half = WORLD.width / 2;
-  const t = (x - (half - 0.5)) / half;
-  const span = Math.sqrt(Math.max(0, 1 - t * t));
-  return Math.round(top + 2 + 17 * span + Math.sin(x * 0.9) * 0.6);
-}
+const idx = (x, y) => y * WORLD_W + x;
 
 export class World {
-  constructor(random) {
-    this.random = random;
-    this.width = WORLD.width;
-    this.height = WORLD.height;
-    this.tiles = new Uint8Array(this.width * this.height);
-    /** Cracked cells: tile index -> { t: seconds since the crack opened, life: seconds until it drops }. */
-    this.cracks = new Map();
-    /** Where the rim erosion has eaten to, on each side. */
-    this.rim = { left: 0, right: this.width - 1 };
-    this.rimTimer = RIM.startDelay;
-    this.rimSide = 0;
-    this.rimSlices = 0;
-    this.clock = 0;
+  constructor(seed = 7) {
+    this.seed = seed;
+    this.w = WORLD_W;
+    this.h = WORLD_H;
+    this.tiles = new Uint8Array(WORLD_W * WORLD_H);
+    this.crack = new Uint8Array(WORLD_W * WORLD_H);
+    this.variant = new Uint8Array(WORLD_W * WORLD_H);
+    this.gems = [];
+    this.gemsLeft = 0;
+    this.solidTotal = 0;
+    this.erosionTimer = 0;
+    this.nextGap = EROSION.startInterval;
+    this.grace = EROSION.grace;
+    this.crackled = 0;
     this.generate();
   }
 
-  index(x, y) {
-    return y * this.width + x;
+  generate() {
+    const rng = makeRng(this.seed * 2654435761 + 97);
+    const cx = (this.w - 1) / 2;
+    const halfSpan = this.w * 0.455;
+    this.topAt = new Int16Array(this.w).fill(-1);
+
+    for (let x = 1; x < this.w - 1; x += 1) {
+      const nx = (x - cx) / halfSpan;
+      if (Math.abs(nx) > 1) continue;
+      const bulge = Math.pow(Math.abs(nx), 2.35);
+      const ripple = (fbm1(x * 0.17, this.seed, 3) - 0.5) * 3.6;
+      const top = Math.round(SURFACE_Y + bulge * 15 + ripple);
+      const depth = Math.round(5 + (1 - Math.abs(nx)) * 25 + fbm1(x * 0.1, this.seed + 4, 2) * 5);
+      const bottom = top + depth;
+      this.topAt[x] = top;
+
+      for (let y = top; y <= bottom && y < this.h; y += 1) {
+        let block = STONE;
+        const into = y - top;
+        if (into === 0) block = Math.abs(nx) > 0.66 ? SAND : GRASS;
+        else if (into <= 3) block = Math.abs(nx) > 0.66 ? SAND : DIRT;
+        else if (into === 4 && Math.abs(nx) > 0.5) block = SAND;
+        if (y === bottom) block = STONE;
+        this.tiles[idx(x, y)] = block;
+        this.variant[idx(x, y)] = Math.floor(rng() * 4);
+      }
+    }
+
+    // A few pale trees for timber, all on the flat middle.
+    const treeXs = [];
+    const treeCount = 6;
+    for (let i = 0; i < treeCount; i += 1) {
+      const x = Math.round(cx - 16 + (i / (treeCount - 1)) * 32 + rng.range(-3, 3));
+      if (x < 4 || x > this.w - 5 || this.topAt[x] < 0) continue;
+      if (Math.abs(x - cx) > 24) continue;
+      if (treeXs.some((t) => Math.abs(t - x) < 4)) continue;
+      treeXs.push(x);
+      this.growTree(x, rng);
+    }
+
+    // Six rim crystals, spread from the middle to the far edges, buried at varied depths.
+    const slots = [-0.78, -0.5, -0.21, 0.09, 0.38, 0.7];
+    rng.shuffle(slots);
+    for (const slot of slots.sort((a, b) => a - b)) {
+      const x = clamp(Math.round(cx + slot * halfSpan), 3, this.w - 4);
+      const top = this.topAt[x] < 0 ? SURFACE_Y : this.topAt[x];
+      let y = -1;
+      for (let tries = 0; tries < 40; tries += 1) {
+        const candidate = top + rng.int(3, 13);
+        if (candidate < this.h - 1 && this.tiles[idx(x, candidate)] !== AIR) {
+          y = candidate;
+          break;
+        }
+      }
+      if (y < 0) y = Math.min(top + 4, this.h - 2);
+      this.tiles[idx(x, y)] = CRYSTAL;
+      this.variant[idx(x, y)] = Math.floor(rng() * 4);
+      this.gems.push({ x, y, collected: false, twinkle: rng.range(0, 6.28) });
+    }
+    this.gemsLeft = this.gems.length;
+
+    for (let i = 0; i < this.tiles.length; i += 1) {
+      if (this.tiles[i] !== AIR) this.solidTotal += 1;
+    }
+    this.initialSolid = this.solidTotal;
+  }
+
+  growTree(x, rng) {
+    const ground = this.topAt[x];
+    if (ground < 1) return;
+    const trunk = rng.int(3, 5);
+    for (let i = 1; i <= trunk; i += 1) {
+      const y = ground - i;
+      if (y > 0) this.tiles[idx(x, y)] = WOOD;
+    }
+    const crownY = ground - trunk;
+    for (let dx = -2; dx <= 2; dx += 1) {
+      for (let dy = -2; dy <= 1; dy += 1) {
+        const lx = x + dx;
+        const ly = crownY + dy;
+        if (lx < 0 || lx >= this.w || ly < 1) continue;
+        if (Math.abs(dx) === 2 && Math.abs(dy) === 2) continue;
+        if (Math.abs(dx) + Math.abs(dy) > 3) continue;
+        if (this.tiles[idx(lx, ly)] === AIR) {
+          this.tiles[idx(lx, ly)] = LEAVES;
+          this.variant[idx(lx, ly)] = Math.floor(rng() * 4);
+        }
+      }
+    }
+    if (crownY > 0 && this.tiles[idx(x, crownY)] === AIR) this.tiles[idx(x, crownY)] = LEAVES;
   }
 
   inBounds(x, y) {
-    return x >= 0 && y >= 0 && x < this.width && y < this.height;
+    return x >= 0 && y >= 0 && x < this.w && y < this.h;
   }
 
   get(x, y) {
     if (!this.inBounds(x, y)) return AIR;
-    return this.tiles[this.index(x, y)];
+    return this.tiles[idx(x, y)];
   }
 
   set(x, y, block) {
-    if (this.inBounds(x, y)) this.tiles[this.index(x, y)] = block;
+    if (!this.inBounds(x, y)) return;
+    this.tiles[idx(x, y)] = block;
+    if (block === AIR) this.crack[idx(x, y)] = 0;
   }
 
-  isSolid(x, y) {
-    return BLOCKS[this.get(x, y)].solid;
+  crackOf(x, y) {
+    return this.inBounds(x, y) ? this.crack[idx(x, y)] : 0;
   }
 
-  /** The first open row above the surface at column x, where a body of `height` tiles fits. */
-  surfaceRow(x) {
-    for (let y = 0; y < this.height; y += 1) {
-      if (this.get(x, y) !== AIR) return y;
+  solidAt(x, y) {
+    const b = this.get(x, y);
+    return b !== AIR;
+  }
+
+  variantAt(x, y) {
+    return this.inBounds(x, y) ? this.variant[idx(x, y)] : 0;
+  }
+
+  spawnPoint() {
+    const cx = Math.floor(this.w / 2);
+    for (let x = cx; x < this.w - 2; x += 1) {
+      const top = this.topAt[x];
+      if (top > 0) return { x: x + 0.5, y: top - 0.01 };
     }
-    return this.height;
+    return { x: cx + 0.5, y: SURFACE_Y - 0.01 };
   }
 
-  generate() {
-    const rng = this.random;
-    const tops = [];
-    const bottoms = [];
-    for (let x = 0; x < this.width; x += 1) {
-      const top = surfaceAt(x);
-      tops.push(top);
-      bottoms.push(Math.min(this.height - 3, bottomAt(x, top)));
-      for (let y = top; y <= bottoms[x]; y += 1) {
-        const depth = y - top;
-        let block = STONE;
-        if (depth === 0) block = GRASS;
-        else if (depth <= 3) block = DIRT;
-        this.set(x, y, block);
+  mine(x, y) {
+    if (!this.inBounds(x, y)) return null;
+    const block = this.tiles[idx(x, y)];
+    if (block === AIR) return null;
+    if (block === CRYSTAL) {
+      const gem = this.gems.find((g) => g.x === x && g.y === y && !g.collected);
+      if (gem) {
+        gem.collected = true;
+        this.gemsLeft -= 1;
       }
+      this.tiles[idx(x, y)] = AIR;
+      this.solidTotal -= 1;
+      return { kind: 'gem', block, x, y };
     }
-    this.tops = tops;
-    this.bottoms = bottoms;
+    this.tiles[idx(x, y)] = AIR;
+    this.crack[idx(x, y)] = 0;
+    this.solidTotal -= 1;
+    return { kind: 'block', block, x, y };
+  }
 
-    // A few sand shelves near the rim, and shallow caves that make the underside interesting.
-    for (let i = 0; i < 6; i += 1) {
-      const x = rng.int(this.width);
-      const len = 2 + rng.int(4);
-      for (let k = 0; k < len; k += 1) {
-        const cx = Math.min(this.width - 1, x + k);
-        const top = tops[cx];
-        if (top === undefined || this.get(cx, top) !== GRASS) continue;
-        this.set(cx, top, SAND);
-        this.set(cx, top + 1, SAND);
-        this.set(cx, top + 2, DIRT);
-      }
-    }
-    for (let i = 0; i < 5; i += 1) {
-      const cx = 12 + rng.int(this.width - 24);
-      const top = tops[cx];
-      const bottom = bottoms[cx];
-      const cy = top + 6 + rng.int(Math.max(1, bottom - top - 8));
-      const r = 1 + rng.int(2);
-      for (let y = cy - r; y <= cy + r; y += 1) {
-        for (let x = cx - r; x <= cx + r; x += 1) {
-          if ((x - cx) ** 2 + (y - cy) ** 2 <= r * r + 1 && this.get(x, y) === STONE) this.set(x, y, AIR);
+  canPlace(x, y) {
+    if (!this.inBounds(x, y)) return false;
+    if (this.tiles[idx(x, y)] !== AIR) return false;
+    return (
+      this.solidAt(x + 1, y) || this.solidAt(x - 1, y) ||
+      this.solidAt(x, y + 1) || this.solidAt(x, y - 1)
+    );
+  }
+
+  place(x, y, block) {
+    if (!this.canPlace(x, y)) return false;
+    this.tiles[idx(x, y)] = block;
+    this.solidTotal += 1;
+    this.variant[idx(x, y)] = (x * 7 + y * 13) % 4;
+    // Timber is the one brace that settles a cracked rim.
+    if (block === WOOD) this.crack[idx(x, y)] = 0;
+    return true;
+  }
+
+  // The outer silhouette of the isle: left and right edge of each filled row, plus the
+  // lowest block of each column. These are the tiles the void is allowed to take.
+  rimTiles() {
+    const left = [];
+    const right = [];
+    const bottom = [];
+    for (let y = 0; y < this.h; y += 1) {
+      let lo = -1;
+      let hi = -1;
+      for (let x = 0; x < this.w; x += 1) {
+        if (this.tiles[idx(x, y)] !== AIR) {
+          if (lo < 0) lo = x;
+          hi = x;
         }
       }
-    }
-
-    // Three little trees: trunk up from the grass, a cap of leaves around the crown.
-    for (const tx of [18, 31, 46]) {
-      const top = this.surfaceRow(tx);
-      if (top >= this.height - 1) continue;
-      const trunk = 3 + rng.int(2);
-      for (let i = 1; i <= trunk; i += 1) this.set(tx, top - i, WOOD);
-      const crown = top - trunk;
-      for (let dy = -2; dy <= 1; dy += 1) {
-        for (let dx = -2; dx <= 2; dx += 1) {
-          const d = dx * dx + dy * dy;
-          if (d > 5 || (dx === 0 && dy === 0)) continue;
-          if (this.get(tx + dx, crown + dy) === AIR) this.set(tx + dx, crown + dy, LEAVES);
-        }
+      if (lo >= 0) {
+        left.push({ x: lo, y });
+        if (hi !== lo) right.push({ x: hi, y });
       }
     }
-
-    // Six gems, spread across the middle so no single shaft finds them all.
-    const gemColumns = [10, 17, 25, 38, 46, 53];
-    for (let i = 0; i < GEMS; i += 1) {
-      const gx = gemColumns[i] + (rng.int(3) - 1);
-      const top = tops[Math.max(0, Math.min(this.width - 1, gx))];
-      const depth = 4 + rng.int(7);
-      let gy = Math.min(this.height - 4, top + depth);
-      while (gy > top + 1 && this.get(gx, gy) !== STONE) gy -= 1;
-      this.set(gx, gy, CRYSTAL);
-    }
-  }
-
-  /**
-   * Where the player wakes up: the open grass nearest the middle of the plateau. The search skips
-   * tree crowns and overhangs, so the run never starts on top of a tree.
-   */
-  spawn() {
-    const centre = Math.floor(this.width / 2);
-    let best = centre;
-    outer: for (let d = 0; d < this.width / 2; d += 1) {
-      for (const x of [centre + d, centre - d]) {
-        if (x < 1 || x >= this.width - 1) continue;
-        const top = this.surfaceRow(x);
-        const block = this.get(x, top);
-        if (block !== GRASS && block !== SAND) continue;
-        let open = true;
-        for (let y = top - 3; y < top; y += 1) if (this.get(x, y) !== AIR) open = false;
-        if (open) {
-          best = x;
-          break outer;
-        }
-      }
-    }
-    const top = this.surfaceRow(best);
-    return { x: best + 0.1, y: top - PLAYER.height };
-  }
-
-  /** Crack the next rim column on one side and schedule its cells to drop top-down. */
-  startRimSlice(side) {
-    const dir = side === 'left' ? 1 : -1;
-    let x = this.rim[side];
-    // Skip columns already emptied (mining, or a previous slice against a jagged face).
-    for (let guard = 0; guard < 6; guard += 1) {
-      if (x < 0 || x >= this.width) return false;
-      let hasSolid = false;
-      for (let y = 0; y < this.height; y += 1) {
-        if (this.get(x, y) !== AIR) {
-          hasSolid = true;
+    for (let x = 0; x < this.w; x += 1) {
+      for (let y = this.h - 1; y >= 0; y -= 1) {
+        if (this.tiles[idx(x, y)] !== AIR) {
+          bottom.push({ x, y });
           break;
         }
       }
-      if (hasSolid) break;
-      x += dir;
-      if (x < 0 || x >= this.width) return false;
     }
-    const cells = [];
-    for (let y = 0; y < this.height; y += 1) {
-      if (this.get(x, y) !== AIR) cells.push(y);
-    }
-    if (cells.length === 0) return false;
-    cells.forEach((y, i) => {
-      this.cracks.set(this.index(x, y), { t: -i * RIM.crackStep, life: RIM.crackLife, announced: false });
-    });
-    // The shoulder: the top blocks of the next two columns inward crack too, so the rim is nibbled
-    // rather than cleanly sliced. This is what makes the edge read as crumbling from above.
-    for (let k = 1; k <= 2; k += 1) {
-      const nx = x + dir * k;
-      if (nx < 0 || nx >= this.width) continue;
-      let taken = 0;
-      for (let y = 0; y < this.height && taken < 2; y += 1) {
-        if (this.get(nx, y) === AIR) continue;
-        const idx = this.index(nx, y);
-        if (!this.cracks.has(idx)) {
-          this.cracks.set(idx, { t: -(0.15 + k * 0.1 + taken * 0.1), life: RIM.crackLife, announced: false });
-        }
-        taken += 1;
-      }
-    }
-    this.rim[side] = x + dir;
-    this.rimSlices += 1;
-    return { x, side, cells: cells.length, dir };
+    return { left, right, bottom };
   }
 
-  /**
-   * Advance the erosion by dt. Calls onEvent('crack', x, y) when a cell first splits and
-   * onEvent('drop', x, y, block) as each cracked block lets go. Returns the slice started this step,
-   * if any.
-   */
-  update(dt, onEvent) {
-    this.clock += dt;
-    for (const [idx, crack] of this.cracks) {
-      crack.t += dt;
-      const x = idx % this.width;
-      const y = Math.floor(idx / this.width);
-      if (!crack.announced && crack.t >= 0) {
-        crack.announced = true;
-        onEvent?.('crack', x, y);
-      }
-      if (crack.t >= crack.life) {
-        const block = this.tiles[idx];
-        this.tiles[idx] = AIR;
-        this.cracks.delete(idx);
-        onEvent?.('drop', x, y, block);
-        // A tree does not hang in the air: when a trunk or leaf block goes, its neighbours go too.
-        if (block === WOOD || block === LEAVES) {
-          for (const [nx, ny] of [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]) {
-            if (!this.inBounds(nx, ny)) continue;
-            const near = this.get(nx, ny);
-            if (near !== WOOD && near !== LEAVES) continue;
-            const nidx = this.index(nx, ny);
-            if (!this.cracks.has(nidx)) this.cracks.set(nidx, { t: 0, life: RIM.crackLife, announced: false });
-          }
-        }
-      }
+  // One erosion beat. Returns the tiles that cracked and the tiles that fell away.
+  erode(gemCount) {
+    const rng = makeRng((this.seed + this.crackled * 131 + Math.floor(this.solidTotal)) >>> 0);
+    const rim = this.rimTiles();
+    const cracked = [];
+    const fallen = [];
+    const picks = [];
+
+    const sideCount = EROSION.sideTrickle;
+    for (let i = 0; i < sideCount; i += 1) {
+      const pool = i % 2 === 0 ? rim.left : rim.right;
+      if (!pool.length) continue;
+      // Bias toward the busier lower rim so the isle eats itself from below as well.
+      const pick = pool[Math.floor(Math.pow(rng(), 0.72) * pool.length)];
+      if (pick) picks.push(pick);
+    }
+    for (let i = 0; i < EROSION.underTrickle; i += 1) {
+      const pick = rim.bottom[Math.floor(rng() * rim.bottom.length)];
+      if (pick) picks.push(pick);
     }
 
-    this.rimTimer -= dt;
-    if (this.rimTimer <= 0 && this.cracks.size === 0 && this.rim.right - this.rim.left > RIM.minWidth) {
-      const side = this.rimSide % 2 === 0 ? 'left' : 'right';
-      this.rimSide += 1;
-      const slice = this.startRimSlice(side);
-      this.rimTimer = slice ? RIM.interval : 0.4;
-      return slice;
+    const seen = new Set();
+    for (const tile of picks) {
+      const key = tile.x + ',' + tile.y;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const i = idx(tile.x, tile.y);
+      const block = this.tiles[i];
+      if (block === AIR || block === CRYSTAL) continue;
+      if (block === WOOD && EROSION.woodResists) {
+        this.crack[i] = 0;
+        continue;
+      }
+      this.crack[i] += 1;
+      if (this.crack[i] >= EROSION.crackStages) {
+        this.tiles[i] = AIR;
+        this.crack[i] = 0;
+        this.solidTotal -= 1;
+        fallen.push({ ...tile, block, gemBoost: gemCount });
+      } else {
+        cracked.push({ ...tile, block, stage: this.crack[i] });
+      }
     }
-    return null;
+    this.crackled += 1;
+    return { cracked, fallen };
   }
 
-  /** How far in the erosion has reached, as a fraction of the isle's half width. */
-  erosionFraction() {
-    const half = this.width / 2;
-    return Math.min(1, (this.rim.left + (this.width - 1 - this.rim.right)) / (2 * half));
+  intervalFor(elapsed, gemCount) {
+    const t = clamp(elapsed / EROSION.rampSeconds, 0, 1);
+    const base = EROSION.startInterval + (EROSION.endInterval - EROSION.startInterval) * t;
+    const pressure = 1 + gemCount * 0.34;
+    return base / pressure;
+  }
+
+  update(dt, elapsed, gemCount) {
+    if (elapsed < this.grace) return null;
+    this.erosionTimer += dt;
+    if (this.erosionTimer < this.nextGap) return null;
+    this.erosionTimer = 0;
+    this.nextGap = this.intervalFor(elapsed, gemCount);
+    return this.erode(gemCount);
+  }
+
+  integrity() {
+    return this.solidTotal / Math.max(1, this.initialSolid ?? this.solidTotal);
   }
 }

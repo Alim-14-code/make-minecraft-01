@@ -1,146 +1,172 @@
-// The four screenshot scenes behind ?shot=title|rim|build|fall.
-//
-// Each scene starts from a fresh isle with the page's seed and then plays the real rules forward —
-// no edited frames. The rim scene simply lets time pass; the build scene carves a lit chamber around
-// a crystal and mines it; the fall scene opens a shaft and drops out of the bottom of the isle.
-import { AIR, CRYSTAL, HOTBAR, STEP, STONE, TILE, WOOD, WORLD } from './config.js';
-import { MODE_LOST, MODE_PLAY, MODE_TITLE, MODE_WON } from './game.js';
+// Deterministic scenes for the four screenshots: ?shot=title|rim|build|fall&seed=7
 
-/** Hold a set of controls for `seconds` of simulated play. */
-function play(game, seconds, controls = {}) {
-  const held = { move: 0, jump: false, dig: false, place: false, mouse: { x: 0, y: 0 }, tile: TILE, ...controls };
-  for (let t = 0; t < seconds; t += STEP) game.step(STEP, held);
+import {
+  TILE, VIEW_W, VIEW_H, AIR, GRASS, DIRT, STONE, WOOD, LEAVES, SAND, CRYSTAL,
+  HOTBAR, SURFACE_Y, COLORS,
+} from './config.js';
+
+function seat(game, tx) {
+  const top = game.world.topAt[Math.round(tx)];
+  const p = game.player;
+  p.x = tx + 0.5 - p.w / 2;
+  p.y = (top > 0 ? top : SURFACE_Y) - p.h - 0.02;
+  p.vx = 0;
+  p.vy = 0;
+  p.onGround = true;
+  p.facing = 1;
+  p.dead = false;
 }
 
-/** Every tile of `block` in the world. */
-function findAll(world, block) {
-  const found = [];
-  for (let y = 0; y < world.height; y += 1) {
-    for (let x = 0; x < world.width; x += 1) {
-      if (world.get(x, y) === block) found.push({ x, y });
+function fill(game, x0, y0, x1, y1, block) {
+  for (let y = y0; y <= y1; y += 1) {
+    for (let x = x0; x <= x1; x += 1) game.world.set(x, y, block);
+  }
+}
+
+function collectSome(game, count) {
+  let taken = 0;
+  for (const gem of game.world.gems) {
+    if (taken >= count) break;
+    gem.collected = true;
+    game.world.set(gem.x, gem.y, AIR);
+    taken += 1;
+  }
+  game.world.gemsLeft = game.world.gems.filter((g) => !g.collected).length;
+  game.gems = count;
+  game.gemScore = count * 250;
+  game.score = game.gemScore + 620;
+}
+
+function collectExcept(game, skipX) {
+  let taken = 0;
+  for (const gem of game.world.gems) {
+    if (gem.x === skipX) continue;
+    gem.collected = true;
+    game.world.set(gem.x, gem.y, AIR);
+    taken += 1;
+  }
+  game.world.gemsLeft = game.world.gems.filter((g) => !g.collected).length;
+  game.gems = taken;
+  game.gemScore = taken * 250;
+}
+
+function crackRim(game, spots) {
+  for (const [x, y, stage] of spots) {
+    if (game.world.inBounds(x, y) && game.world.get(x, y) !== AIR) {
+      game.world.crack[y * game.world.w + x] = stage;
     }
   }
-  return found;
 }
 
-/** The crystal whose chamber will sit deepest without being lost in a corner of the keel. */
-function pickCrystal(world) {
-  const crystals = findAll(world, CRYSTAL);
-  let best = null;
-  let bestScore = Infinity;
-  for (const gem of crystals) {
-    const depth = gem.y - world.surfaceRow(gem.x);
-    const edge = Math.min(gem.x, world.width - 1 - gem.x);
-    const score = Math.abs(depth - 8) + Math.abs(edge - 20) * 0.15;
-    if (score < bestScore) {
-      best = gem;
-      bestScore = score;
-    }
+function lookAt(game, x, y, instant = true) {
+  game.renderer.follow({ x, y }, 0, instant);
+  game.renderer.camera.x = Math.max(0, Math.min(game.world.w * TILE - VIEW_W, game.renderer.camera.x));
+}
+
+export function setupShot(game, name) {
+  game.renderer.time = name === 'title' ? 3 : 24;
+  const world = game.world;
+
+  if (name === 'title') {
+    game.state = 'title';
+    game.newSeed();
+    world.gems.forEach((g) => {
+      if (g.x > 26 && g.x < 60) game.renderer.sparkle(g.x, g.y, 2);
+    });
+    game.renderer.camera.x = world.w * TILE / 2 - VIEW_W / 2;
+    game.renderer.camera.y = SURFACE_Y * TILE - 182;
+    return;
   }
-  return best;
-}
 
-export function stageShot(name, game) {
-  const mouse = { x: 0, y: 0, inside: true };
+  game.state = 'play';
+  game.newSeed();
+
   if (name === 'rim') {
-    game.reset(MODE_PLAY);
-    play(game, 52);
-    game.run.time = 74;
-    game.run.message = '';
-    const b = game.player.body;
-    mouse.x = (b.x + 0.4) * TILE;
-    mouse.y = (b.y + 1) * TILE;
-    return mouse;
+    for (let i = 0; i < 7; i += 1) world.erode(2);
+    seat(game, 15);
+    collectSome(game, 2);
+    game.elapsed = 71;
+    game.score = 1240;
+    game.player.selected = 4;
+    game.player.inventory[WOOD] = 3;
+    game.player.inventory[STONE] = 9;
+    game.player.inventory[DIRT] = 6;
+    game.integrity = world.solidTotal / world.initialSolid;
+    crackRim(game, [
+      [13, world.topAt[13], 3], [13, world.topAt[13] + 1, 2],
+      [11, world.topAt[11], 2], [11, world.topAt[11] + 1, 3],
+      [17, world.topAt[17], 1], [9, world.topAt[9], 2],
+      [16, world.topAt[16] + 2, 3], [12, world.topAt[12] + 3, 2],
+    ]);
+    game.say('THE RIM IS CRACKING — TIMBER HOLDS IT', COLORS.danger, 9);
+    game.messageTimer = 9;
+    game.aim = { x: 13, y: world.topAt[13] + 1, block: DIRT, valid: true, reach: true, placing: true };
+    lookAt(game, game.player.cx, game.player.feet - 3);
+    game.renderer.camera.x = Math.max(-160, game.renderer.camera.x - 150);
+    for (let i = 0; i < 5; i += 1) game.renderer.burst(13, world.topAt[13], DIRT, 2, 1.4);
+    return;
   }
 
   if (name === 'build') {
-    game.reset(MODE_PLAY);
-    play(game, 0.3);
-    const world = game.world;
-    const gem = pickCrystal(world);
-    if (gem !== null) {
-      const floor = gem.y + 2;
-      const top = world.surfaceRow(gem.x);
-      // A lit chamber: five tiles wide, four tall, with a stone sill and a shaft to the sky.
-      for (let x = gem.x - 2; x <= gem.x + 2; x += 1) {
-        for (let y = gem.y - 2; y <= gem.y + 1; y += 1) {
-          if (x === gem.x && y === gem.y) continue;
-          world.set(x, y, AIR);
-          world.cracks.delete(world.index(x, y));
-        }
-        world.set(x, floor, STONE);
-      }
-      for (let y = top; y < gem.y - 2; y += 1) {
-        world.set(gem.x, y, AIR);
-        world.cracks.delete(world.index(gem.x, y));
-      }
-      game.player.reset(gem.x - 1.6, floor - game.player.body.height);
-      play(game, 0.25);
-
-      // Build: a wood post on the right, a stone lintel over the shaft, then take the crystal.
-      game.selectSlot(HOTBAR.indexOf(WOOD));
-      game.placeAt(gem.x + 1, floor - 1);
-      game.placeAt(gem.x + 1, floor - 2);
-      game.placeAt(gem.x + 1, floor - 3);
-      game.selectSlot(HOTBAR.indexOf(STONE));
-      game.placeAt(gem.x - 2, floor - 3);
-      game.placeAt(gem.x + 2, floor - 3);
-      play(game, 0.15);
-      game.digAt(gem.x, gem.y);
-      game.selectSlot(0);
-      game.placeAt(gem.x - 2, floor - 1);
-      play(game, 0.6);
-      game.run.time = 51;
-      if (game.run.gems > 0) {
-        game.run.message = 'Crystal 1 of 6';
-        game.run.messageT = 3;
-      }
-      // Park the cursor on a still-solid wall so the screenshot shows the reach highlight, not a hole.
-      let aimX = gem.x + 3;
-      if (world.get(aimX, gem.y) === AIR) aimX = gem.x - 3;
-      mouse.x = (aimX + 0.5) * TILE;
-      mouse.y = (gem.y + 0.5) * TILE;
-    }
-    return mouse;
+    for (let i = 0; i < 3; i += 1) world.erode(3);
+    const cut = 35;
+    const base = world.topAt[cut];
+    const buried = world.gems.find((g) => g.x === cut) ?? world.gems.find((g) => !g.collected);
+    const gemY = buried ? buried.y : base + 8;
+    // A pit dug straight down to a buried crystal, then bridged and braced with new timber.
+    fill(game, cut - 4, base, cut + 3, gemY, AIR);
+    fill(game, cut - 4, base, cut + 3, base, WOOD);
+    fill(game, cut - 4, base + 1, cut - 4, gemY, STONE);
+    fill(game, cut + 3, base + 1, cut + 3, gemY, STONE);
+    fill(game, cut - 2, base - 1, cut - 2, base - 3, WOOD);
+    fill(game, cut + 1, base - 1, cut + 1, base - 3, WOOD);
+    fill(game, cut - 2, base - 4, cut + 1, base - 4, LEAVES);
+    fill(game, cut - 5, base - 1, cut - 5, base - 2, WOOD);
+    fill(game, cut + 4, base - 1, cut + 4, base - 2, STONE);
+    for (let s = 0; s < 5; s += 1) fill(game, cut - 4 + s, base + 4 + s, cut - 4 + s, base + 4 + s, WOOD);
+    fill(game, cut - 2, gemY + 1, cut + 2, gemY + 1, SAND);
+    if (buried) world.set(buried.x, buried.y, CRYSTAL);
+    game.player.x = cut + 0.5 - game.player.w / 2;
+    game.player.y = base - 1 - game.player.h - 0.02;
+    game.player.vx = 0;
+    game.player.vy = 0;
+    game.player.onGround = true;
+    game.player.facing = 1;
+    game.player.dead = false;
+    collectExcept(game, cut);
+    game.score = game.gemScore + 810;
+    game.elapsed = 96;
+    game.player.selected = 4;
+    game.player.inventory = { [GRASS]: 2, [DIRT]: 7, [STONE]: 5, [WOOD]: 8, [LEAVES]: 3, [SAND]: 1 };
+    game.player.swing = 0.55;
+    game.player.blocksPlaced = 23;
+    game.integrity = world.solidTotal / world.initialSolid;
+    game.say('TIMBER SPANS WHAT YOU DIG', COLORS.mint, 9);
+    game.messageTimer = 9;
+    game.aim = { x: cut + 1, y: base + 2, block: DIRT, valid: true, reach: true, placing: true };
+    crackRim(game, [[cut + 4, base - 1, 2], [cut - 5, base - 2, 2], [cut + 5, base, 1]]);
+    lookAt(game, cut + 2, (base + gemY) / 2 - 0.5);
+    for (let i = 0; i < 6; i += 1) game.renderer.burst(cut + 1, base + 2, WOOD, 2, 1.1);
+    return;
   }
 
   if (name === 'fall') {
-    game.reset(MODE_PLAY);
-    play(game, 0.4);
-    const world = game.world;
-    const shaftX = 50;
-    const lip = world.surfaceRow(shaftX);
-    // Cut a shaft right through the keel, then step in and let the void have it.
-    for (let y = 0; y < world.height; y += 1) {
-      world.set(shaftX, y, AIR);
-      world.set(shaftX + 1, y, AIR);
-    }
-    game.player.reset(shaftX + 0.1, lip - 0.3);
-    play(game, 0.5);
-    for (let i = 0; i < 600 && game.player.body.y < WORLD.height - 10; i += 1) play(game, STEP);
-    game.run.mode = MODE_LOST;
-    game.run.time = 104;
-    game.run.message = '';
-    const b = game.player.body;
-    mouse.x = (b.x + 0.5) * TILE;
-    mouse.y = (b.y + 0.8) * TILE;
-    return mouse;
+    for (let i = 0; i < 6; i += 1) world.erode(3);
+    collectSome(game, 3);
+    game.elapsed = 104;
+    game.state = 'lost';
+    game.player.dead = true;
+    game.player.x = 6.3;
+    game.player.y = 48.2;
+    game.player.vy = 430;
+    game.player.fallSpeed = 430;
+    game.player.facing = 1;
+    game.integrity = world.solidTotal / world.initialSolid;
+    game.renderer.camera.x = -120;
+    game.renderer.camera.y = 32 * TILE;
+    crackRim(game, [[5, 36, 3], [5, 37, 2], [6, 35, 2], [4, 38, 3], [7, 34, 1]]);
+    for (let i = 0; i < 12; i += 1) game.renderer.burst(5, 36, DIRT, 3, 2.6);
+    for (let i = 0; i < 14; i += 1) game.renderer.burst(6.6, 44, STONE, 2, 1.8);
+    for (let i = 0; i < 6; i += 1) game.renderer.burst(6.5, 47, DIRT, 2, 1.4);
   }
-
-  if (name === 'won') {
-    game.reset(MODE_PLAY);
-    play(game, 0.3);
-    game.run.gems = 6;
-    game.run.mined = 34;
-    game.run.placed = 12;
-    game.run.score = game.run.gems * 250 + game.run.mined * 5 + game.run.placed * 2;
-    game.run.time = 126;
-    game.run.mode = MODE_WON;
-    return mouse;
-  }
-
-  game.reset(MODE_TITLE);
-  mouse.x = TILE * 34;
-  mouse.y = TILE * 6;
-  return mouse;
 }

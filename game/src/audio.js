@@ -1,121 +1,169 @@
-// WebAudio sounds, made from oscillators and noise — no files, no network.
-//
-// Browsers refuse to start an AudioContext before a gesture, so the context opens lazily on the first
-// play() after the player has clicked or pressed a key. Every sound is short and ends itself: nothing
-// is scheduled after it, and nothing is decoded.
+// Every sound is synthesised here at run time: no audio files, no network.
 
-export function createAudio() {
-  let ctx = null;
-  let master = null;
-  let muted = false;
-  /** One reusable noise buffer: mining and building are frequent, resampling it is cheap. */
-  let noiseBuffer = null;
+import { STONE, WOOD } from './config.js';
 
-  function open() {
-    if (ctx === null) {
-      const AC = window.AudioContext ?? window.webkitAudioContext;
-      if (!AC) return null;
-      ctx = new AC();
-      master = ctx.createGain();
-      master.gain.value = 0.32;
-      master.connect(ctx.destination);
-    }
-    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-    return ctx;
+export class Audio {
+  constructor() {
+    this.ctx = null;
+    this.master = null;
+    this.drone = null;
+    this.muted = false;
   }
 
-  /** A short tone with an exponential fall, the bread of all these sounds. */
-  function tone(freq, to, duration, type, gain, delay = 0) {
-    if (!open() || muted) return;
-    const t = ctx.currentTime + delay;
-    const osc = ctx.createOscillator();
-    const env = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, t);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(20, to), t + duration);
-    env.gain.setValueAtTime(0.0001, t);
-    env.gain.exponentialRampToValueAtTime(gain, t + 0.008);
-    env.gain.exponentialRampToValueAtTime(0.0001, t + duration);
-    osc.connect(env).connect(master);
-    osc.start(t);
-    osc.stop(t + duration + 0.02);
+  unlock() {
+    if (this.ctx) {
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+      return;
+    }
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return;
+    try {
+      this.ctx = new Ctor();
+    } catch {
+      return;
+    }
+    this.master = this.ctx.createGain();
+    this.master.gain.value = 0.55;
+    this.master.connect(this.ctx.destination);
+    this.startDrone();
   }
 
-  /** A burst of filtered noise for rock and dirt. */
-  function noise(duration, gain, cutoff, delay = 0) {
-    if (!open() || muted) return;
-    const t = ctx.currentTime + delay;
-    if (noiseBuffer === null) {
-      const length = Math.floor(ctx.sampleRate * 0.75);
-      noiseBuffer = ctx.createBuffer(1, length, ctx.sampleRate);
-      const data = noiseBuffer.getChannelData(0);
-      for (let i = 0; i < length; i += 1) data[i] = Math.random() * 2 - 1;
-    }
-    const source = ctx.createBufferSource();
-    source.buffer = noiseBuffer;
-    source.loop = true;
+  startDrone() {
+    const ctx = this.ctx;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+    gain.gain.linearRampToValueAtTime(0.05, ctx.currentTime + 3);
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.value = cutoff;
-    const env = ctx.createGain();
-    env.gain.value = gain;
-    source.connect(filter).connect(env).connect(master);
-    source.start(t);
-    source.stop(t + duration + 0.02);
+    filter.frequency.value = 260;
+    const a = ctx.createOscillator();
+    a.type = 'sine';
+    a.frequency.value = 55;
+    const b = ctx.createOscillator();
+    b.type = 'triangle';
+    b.frequency.value = 82.5;
+    b.detune.value = -7;
+    a.connect(filter);
+    b.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.master);
+    a.start();
+    b.start();
+    this.drone = { gain, a, b };
   }
 
-  return {
-    /** Boots meeting the ground after a drop. */
-    land() {
-      noise(0.11, 0.34, 320);
-      tone(92, 44, 0.13, 'sine', 0.16);
-    },
-    /** A pick into stone or dirt: a filtered knock with a little pitch. */
-    mine(block = 0) {
-      noise(0.09, 0.5, 900 + block * 120);
-      tone(180 - block * 8, 70, 0.08, 'square', 0.08);
-    },
-    /** Setting a block down: a soft low thud, different for soft and hard blocks. */
-    place(block = 0) {
-      noise(0.07, 0.32, 500 + block * 60);
-      tone(120, 60, 0.1, 'triangle', 0.16);
-    },
-    /** A crystal: two bright notes that ring. */
-    gem() {
-      tone(880, 880, 0.16, 'sine', 0.22);
-      tone(1320, 1320, 0.3, 'sine', 0.16, 0.07);
-      tone(1760, 1760, 0.42, 'triangle', 0.08, 0.14);
-    },
-    /** The rim giving way: a low grind with a scatter of clicks. */
-    crack() {
-      noise(0.16, 0.22, 420);
-      tone(90, 55, 0.2, 'sawtooth', 0.05);
-    },
-    /** A block falling into the void: a long descending sweep and a whisper of noise. */
-    drop() {
-      tone(420, 90, 0.55, 'triangle', 0.09);
-      noise(0.35, 0.18, 700);
-    },
-    /** The player falling: a longer, sadder slide all the way down. */
-    fall() {
-      tone(330, 42, 1.35, 'sine', 0.24);
-      tone(220, 30, 1.6, 'triangle', 0.12, 0.05);
-      noise(1.1, 0.2, 300);
-    },
-    /** All six gems: a small rising arpeggio. */
-    win() {
-      [523, 659, 784, 1047].forEach((f, i) => tone(f, f, 0.34, 'sine', 0.16, i * 0.11));
-    },
-    toggleMute() {
-      muted = !muted;
-      return muted;
-    },
-    get muted() {
-      return muted;
-    },
-    /** A user gesture: open the context now so the first real sound is not late. */
-    unlock() {
-      open();
-    },
-  };
+  tone(opts) {
+    if (!this.ctx || this.muted) return;
+    const ctx = this.ctx;
+    const {
+      freq = 440, type = 'sine', dur = 0.18, gain = 0.18,
+      slideTo = null, delay = 0, attack = 0.006,
+    } = opts;
+    const t0 = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t0);
+    env.gain.linearRampToValueAtTime(gain, t0 + attack);
+    env.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(env);
+    env.connect(this.master);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.03);
+  }
+
+  noise(opts) {
+    if (!this.ctx || this.muted) return;
+    const ctx = this.ctx;
+    const { dur = 0.2, gain = 0.12, freq = 900, q = 0.9, type = 'bandpass', delay = 0 } = opts;
+    const frames = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buffer = ctx.createBuffer(1, frames, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < frames; i += 1) data[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = type;
+    filter.frequency.value = freq;
+    filter.Q.value = q;
+    const env = ctx.createGain();
+    const t0 = ctx.currentTime + delay;
+    env.gain.setValueAtTime(gain, t0);
+    env.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(filter);
+    filter.connect(env);
+    env.connect(this.master);
+    src.start(t0);
+    src.stop(t0 + dur);
+  }
+
+  mine(block) {
+    const hard = block === STONE ? 620 : block === WOOD ? 380 : 760;
+    this.noise({ dur: 0.1, gain: 0.1, freq: hard, q: 1.4 });
+    this.tone({ freq: 170, type: 'square', dur: 0.07, gain: 0.05, slideTo: 110 });
+  }
+
+  place() {
+    this.noise({ dur: 0.07, gain: 0.06, freq: 500, q: 1.1, type: 'lowpass' });
+    this.tone({ freq: 210, type: 'triangle', dur: 0.1, gain: 0.09, slideTo: 300 });
+  }
+
+  gem() {
+    const notes = [784, 988, 1319, 1568];
+    notes.forEach((f, i) => this.tone({ freq: f, type: 'triangle', dur: 0.5, gain: 0.1, delay: i * 0.075 }));
+    this.tone({ freq: 392, type: 'sine', dur: 0.9, gain: 0.06, delay: 0.1 });
+  }
+
+  crack() {
+    this.noise({ dur: 0.14, gain: 0.1, freq: 1400, q: 2.2 });
+    this.tone({ freq: 90, type: 'sawtooth', dur: 0.2, gain: 0.04, slideTo: 55 });
+  }
+
+  crumble() {
+    this.noise({ dur: 0.55, gain: 0.16, freq: 420, q: 0.7, type: 'lowpass' });
+    this.noise({ dur: 0.35, gain: 0.09, freq: 1800, q: 1.2, delay: 0.03 });
+  }
+
+  jump() {
+    this.tone({ freq: 320, type: 'triangle', dur: 0.2, gain: 0.08, slideTo: 620 });
+  }
+
+  land() {
+    this.noise({ dur: 0.12, gain: 0.07, freq: 260, q: 0.8, type: 'lowpass' });
+  }
+
+  step() {
+    this.noise({ dur: 0.05, gain: 0.025, freq: 700, q: 1.2 });
+  }
+
+  start() {
+    const notes = [262, 330, 392, 523];
+    notes.forEach((f, i) => this.tone({ freq: f, type: 'triangle', dur: 0.6, gain: 0.09, delay: i * 0.11 }));
+  }
+
+  warn() {
+    this.tone({ freq: 196, type: 'square', dur: 0.18, gain: 0.05 });
+    this.tone({ freq: 147, type: 'square', dur: 0.26, gain: 0.05, delay: 0.16 });
+  }
+
+  fall() {
+    this.tone({ freq: 700, type: 'sawtooth', dur: 1.3, gain: 0.09, slideTo: 48 });
+    this.noise({ dur: 1.1, gain: 0.08, freq: 300, q: 0.6, type: 'lowpass' });
+  }
+
+  win() {
+    const notes = [523, 659, 784, 1047, 1319];
+    notes.forEach((f, i) => this.tone({ freq: f, type: 'triangle', dur: 0.75, gain: 0.1, delay: i * 0.13 }));
+  }
+
+  lose() {
+    const notes = [392, 330, 262, 196];
+    notes.forEach((f, i) => this.tone({ freq: f, type: 'sine', dur: 0.8, gain: 0.12, delay: i * 0.17 }));
+  }
+
+  ui() {
+    this.tone({ freq: 660, type: 'square', dur: 0.05, gain: 0.03 });
+  }
 }
