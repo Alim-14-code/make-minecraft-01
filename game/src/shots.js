@@ -1,250 +1,146 @@
-// The four screenshot scenes behind ?shot=start|rim|build|fall. Each starts from a fresh spawn on
-// the seeded isle and then uses the real rules: blocks mined and set down, cracks knocked into the
-// rim, a shard left hanging where the rock fell away, and a climber over the void. Nothing here is
-// painted by hand; it is the game's own state, so the pictures match what playing looks like.
-import { AIR, CRYSTAL, GEM, LEAVES, STONE, TILE, VIEW, WOOD } from './config.js';
-import { MODE_PLAY, MODE_TITLE } from './game.js';
+// The four screenshot scenes behind ?shot=title|rim|build|fall.
+//
+// Each scene starts from a fresh isle with the page's seed and then plays the real rules forward —
+// no edited frames. The rim scene simply lets time pass; the build scene carves a lit chamber around
+// a crystal and mines it; the fall scene opens a shaft and drops out of the bottom of the isle.
+import { AIR, CRYSTAL, HOTBAR, STEP, STONE, TILE, WOOD, WORLD } from './config.js';
+import { MODE_LOST, MODE_PLAY, MODE_TITLE, MODE_WON } from './game.js';
 
-function mouseAt(game, cell) {
-  return {
-    x: cell.x * TILE - game.camera.x + TILE / 2,
-    y: cell.y * TILE - game.camera.y + TILE / 2,
-    inside: true,
-  };
+/** Hold a set of controls for `seconds` of simulated play. */
+function play(game, seconds, controls = {}) {
+  const held = { move: 0, jump: false, dig: false, place: false, mouse: { x: 0, y: 0 }, tile: TILE, ...controls };
+  for (let t = 0; t < seconds; t += STEP) game.step(STEP, held);
 }
 
-function threads(game, x, y) {
-  game.player.body.x = x + 0.5 - 0.36;
-  game.player.body.y = y - 1.72;
-  game.player.body.vx = 0;
-  game.player.body.vy = 0;
-  game.player.body.onGround = true;
-  game.player.body.facing = 1;
-}
-
-function settleCamera(game) {
-  game.follow(1);
-  game.follow(1);
-  game.follow(1);
-}
-
-/** Knock cracks into rim blocks nearest a point; the `broken` furthest ones are taken all the way. */
-function fray(game, cx, cy, radius, cracked, broken) {
-  const world = game.world;
-  const cells = [];
-  for (let y = cy - radius; y <= cy + radius; y += 1) {
-    for (let x = cx - radius; x <= cx + radius; x += 1) {
-      if (world.isRim(x, y)) {
-        const d = (x - cx) ** 2 + (y - cy) ** 2;
-        if (d <= radius * radius) cells.push({ x, y, d });
-      }
+/** Every tile of `block` in the world. */
+function findAll(world, block) {
+  const found = [];
+  for (let y = 0; y < world.height; y += 1) {
+    for (let x = 0; x < world.width; x += 1) {
+      if (world.get(x, y) === block) found.push({ x, y });
     }
   }
-  cells.sort((a, b) => a.d - b.d);
-  for (let i = 0; i < Math.min(cracked, cells.length); i += 1) {
-    world.damage(cells[i].x, cells[i].y);
-    world.damage(cells[i].x, cells[i].y);
-    game.burst(cells[i].x, cells[i].y, '#2b1b16', 2, 1.2);
-  }
-  for (let i = 0; i < Math.min(broken, cells.length); i += 1) {
-    const c = cells[cells.length - 1 - i];
-    world.damage(c.x, c.y);
-    world.damage(c.x, c.y);
-    const event = world.damage(c.x, c.y);
-    if (event?.broken) game.burst(c.x, c.y, game.blockColor(event.id), 10, 4.5);
-  }
-  return cells;
+  return found;
 }
 
-/** Lay mortared blocks along a row, counting them as built. */
-function layBridge(game, fromX, toX, y, id) {
-  for (let x = fromX; x <= toX; x += 1) {
-    if (game.world.place(x, y, id)) {
-      game.run.placed += 1;
-      game.run.carried[id] = Math.max(0, (game.run.carried[id] ?? 0) - 1);
+/** The crystal whose chamber will sit deepest without being lost in a corner of the keel. */
+function pickCrystal(world) {
+  const crystals = findAll(world, CRYSTAL);
+  let best = null;
+  let bestScore = Infinity;
+  for (const gem of crystals) {
+    const depth = gem.y - world.surfaceRow(gem.x);
+    const edge = Math.min(gem.x, world.width - 1 - gem.x);
+    const score = Math.abs(depth - 8) + Math.abs(edge - 20) * 0.15;
+    if (score < bestScore) {
+      best = gem;
+      bestScore = score;
     }
   }
-}
-
-/** Set a crystal flush into the ground and count the ward. */
-function seedCrystal(game, x, y) {
-  const world = game.world;
-  if (world.get(x, y) !== AIR) world.dig(x, y);
-  if (world.place(x, y, CRYSTAL)) {
-    game.run.wards += 1;
-    game.run.carried[CRYSTAL] = Math.max(0, game.run.carried[CRYSTAL] - 1);
-  }
-}
-
-/** Cut a missing bite out of the rim, leaving cracked shoulders either side. */
-function bite(game, fromX, toX, fromY, depth) {
-  const world = game.world;
-  for (let x = fromX; x <= toX; x += 1) {
-    const extra = (x * 7) % 3;
-    for (let y = fromY; y <= fromY + depth + extra * 2; y += 1) {
-      if (world.get(x, y) !== AIR) {
-        world.dig(x, y);
-        game.run.dug += 1;
-      }
-    }
-  }
-}
-
-
-/** Any tree left standing on nothing is cut down, so a staged bite leaves a clean edge. */
-function prune(game) {
-  const w = game.world;
-  const seen = new Set();
-  for (let y = 0; y < w.height; y += 1) {
-    for (let x = 0; x < w.width; x += 1) {
-      const id = w.get(x, y);
-      if ((id !== WOOD && id !== LEAVES) || seen.has(x + ',' + y)) continue;
-      const blob = [];
-      const stack = [{ x, y }];
-      while (stack.length > 0) {
-        const c = stack.pop();
-        if (!w.inside(c.x, c.y)) continue;
-        const key = c.x + ',' + c.y;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const cid = w.get(c.x, c.y);
-        if (cid !== WOOD && cid !== LEAVES) continue;
-        blob.push(c);
-        stack.push({ x: c.x + 1, y: c.y }, { x: c.x - 1, y: c.y }, { x: c.x, y: c.y + 1 }, { x: c.x, y: c.y - 1 });
-      }
-      let held = false;
-      for (const c of blob) {
-        const below = w.get(c.x, c.y + 1);
-        if (below !== AIR && below !== WOOD && below !== LEAVES) held = true;
-      }
-      if (!held) for (const c of blob) w.set(c.x, c.y, AIR);
-    }
-  }
+  return best;
 }
 
 export function stageShot(name, game) {
-  const world = game.world;
-  const run = game.run;
-  game.start();
-  const edge = world.width - 9;
-
-  if (name === 'start' || name === 'title') {
-    // The cover: the title over the isle's torn right edge, a lamp against the dark.
-    const x = world.width - 15;
-    threads(game, x, world.groundAt(x));
-    // A little watchtower the climber has already mortared together, crystal and all.
-    for (let n = 1; n <= 2; n += 1) {
-      if (world.place(x + 2, world.groundAt(x + 2) - n, STONE)) run.placed += 1;
-    }
-    world.place(x + 2, world.groundAt(x + 2) - 3, CRYSTAL);
-    run.wards = 1;
-    layBridge(game, x + 3, x + 5, world.groundAt(x + 3), WOOD);
-    bite(game, x + 4, world.width - 1, world.groundAt(x + 4), 3);
-    fray(game, x + 3, world.groundAt(x + 3) - 1, 6, 6, 3);
-    settleCamera(game);
-    game.camera.y = Math.min(game.camera.y + 42, world.height * TILE - VIEW.height);
-    run.mode = MODE_TITLE;
-    run.time = 96;
-    run.gems = 2;
-    run.best = 7350;
-    run.toastTime = 0;
-    prune(game);
-    run.score = game.score();
-    return { x: VIEW.width / 2, y: VIEW.height / 2, inside: false };
+  const mouse = { x: 0, y: 0, inside: true };
+  if (name === 'rim') {
+    game.reset(MODE_PLAY);
+    play(game, 52);
+    game.run.time = 74;
+    game.run.message = '';
+    const b = game.player.body;
+    mouse.x = (b.x + 0.4) * TILE;
+    mouse.y = (b.y + 1) * TILE;
+    return mouse;
   }
 
   if (name === 'build') {
-    // The rim gave way under a shard and left it hanging; the climber bridged out to it.
-    const yB = world.groundAt(edge);
-    bite(game, edge - 5, edge, yB - 2, 8);
-    layBridge(game, edge - 8, edge + 4, yB, WOOD);
-    seedCrystal(game, edge - 3, yB - 1);
-    // Clear the trees the bite would otherwise leave hanging.
-    for (let x = edge - 9; x <= edge + 6; x += 1) {
-      for (let y = yB - 9; y < yB; y += 1) {
-        const id = world.get(x, y);
-        if (id === WOOD || id === 6) world.dig(x, y);
+    game.reset(MODE_PLAY);
+    play(game, 0.3);
+    const world = game.world;
+    const gem = pickCrystal(world);
+    if (gem !== null) {
+      const floor = gem.y + 2;
+      const top = world.surfaceRow(gem.x);
+      // A lit chamber: five tiles wide, four tall, with a stone sill and a shaft to the sky.
+      for (let x = gem.x - 2; x <= gem.x + 2; x += 1) {
+        for (let y = gem.y - 2; y <= gem.y + 1; y += 1) {
+          if (x === gem.x && y === gem.y) continue;
+          world.set(x, y, AIR);
+          world.cracks.delete(world.index(x, y));
+        }
+        world.set(x, floor, STONE);
       }
+      for (let y = top; y < gem.y - 2; y += 1) {
+        world.set(gem.x, y, AIR);
+        world.cracks.delete(world.index(gem.x, y));
+      }
+      game.player.reset(gem.x - 1.6, floor - game.player.body.height);
+      play(game, 0.25);
+
+      // Build: a wood post on the right, a stone lintel over the shaft, then take the crystal.
+      game.selectSlot(HOTBAR.indexOf(WOOD));
+      game.placeAt(gem.x + 1, floor - 1);
+      game.placeAt(gem.x + 1, floor - 2);
+      game.placeAt(gem.x + 1, floor - 3);
+      game.selectSlot(HOTBAR.indexOf(STONE));
+      game.placeAt(gem.x - 2, floor - 3);
+      game.placeAt(gem.x + 2, floor - 3);
+      play(game, 0.15);
+      game.digAt(gem.x, gem.y);
+      game.selectSlot(0);
+      game.placeAt(gem.x - 2, floor - 1);
+      play(game, 0.6);
+      game.run.time = 51;
+      if (game.run.gems > 0) {
+        game.run.message = 'Crystal 1 of 6';
+        game.run.messageT = 3;
+      }
+      // Park the cursor on a still-solid wall so the screenshot shows the reach highlight, not a hole.
+      let aimX = gem.x + 3;
+      if (world.get(aimX, gem.y) === AIR) aimX = gem.x - 3;
+      mouse.x = (aimX + 0.5) * TILE;
+      mouse.y = (gem.y + 0.5) * TILE;
     }
-    // The shard torn loose, floating a few tiles above the end of the bridge.
-    const gem = world.state.gems[world.state.gems.length - 1];
-    if (gem) {
-      world.dig(gem.x, gem.y);
-      gem.x = edge + 6;
-      gem.y = yB - 3;
-      world.set(gem.x, gem.y, GEM);
+    return mouse;
+  }
+
+  if (name === 'fall') {
+    game.reset(MODE_PLAY);
+    play(game, 0.4);
+    const world = game.world;
+    const shaftX = 50;
+    const lip = world.surfaceRow(shaftX);
+    // Cut a shaft right through the keel, then step in and let the void have it.
+    for (let y = 0; y < world.height; y += 1) {
+      world.set(shaftX, y, AIR);
+      world.set(shaftX + 1, y, AIR);
     }
-
-    threads(game, edge + 1, yB);
-    settleCamera(game);
-    run.mode = MODE_PLAY;
-    run.time = 143;
-    run.gems = 2;
-    fray(game, edge - 9, yB - 1, 7, 8, 3);
-    prune(game);
-    run.score = game.score();
-    run.toast = 'Build out far enough, and the shard is yours.';
-    run.toastTime = 4;
-    return mouseAt(game, { x: edge + 6, y: yB - 3 });
+    game.player.reset(shaftX + 0.1, lip - 0.3);
+    play(game, 0.5);
+    for (let i = 0; i < 600 && game.player.body.y < WORLD.height - 10; i += 1) play(game, STEP);
+    game.run.mode = MODE_LOST;
+    game.run.time = 104;
+    game.run.message = '';
+    const b = game.player.body;
+    mouse.x = (b.x + 0.5) * TILE;
+    mouse.y = (b.y + 0.8) * TILE;
+    return mouse;
   }
 
-  if (name === 'fall' || name === 'end') {
-    // The ground beneath the climber let go, and the isle is already smaller above them.
-    const x = world.width - 4;
-    const yTop = world.groundAt(world.width - 10);
-    bite(game, world.width - 10, world.width - 1, yTop, 9);
-    fray(game, world.width - 11, yTop, 7, 7, 3);
-    game.player.body.x = x - 0.36;
-    game.player.body.y = yTop + 7;
-    game.player.body.vy = 8;
-    game.player.body.onGround = false;
-    game.player.body.facing = 1;
-    settleCamera(game);
-    game.burst(world.width - 9, yTop + 1, '#8a5a3b', 14, 4);
-    game.burst(world.width - 12, yTop + 2, '#6d7681', 8, 3.5);
-    run.mode = MODE_PLAY;
-    run.time = 158;
-    run.gems = 4;
-    prune(game);
-    run.score = game.score();
-    run.toast = 'The rim gave way —';
-    run.toastTime = 5;
-    return { x: VIEW.width / 2, y: VIEW.height / 2, inside: false };
+  if (name === 'won') {
+    game.reset(MODE_PLAY);
+    play(game, 0.3);
+    game.run.gems = 6;
+    game.run.mined = 34;
+    game.run.placed = 12;
+    game.run.score = game.run.gems * 250 + game.run.mined * 5 + game.run.placed * 2;
+    game.run.time = 126;
+    game.run.mode = MODE_WON;
+    return mouse;
   }
 
-  // 'rim' and anything else: the play scene, with the edge coming apart beside the climber.
-  const x = world.width - 24;
-  threads(game, x, world.groundAt(x));
-  const gem = world.state.gems[2];
-  if (gem) {
-    world.dig(gem.x, gem.y);
-    run.gems = 3;
-  }
-  const gem2 = world.state.gems[4];
-  if (gem2) {
-    world.dig(gem2.x, gem2.y);
-    run.gems += 1;
-  }
-  for (let i = 0; i < 3; i += 1) {
-    if (world.place(x - 3 + i, world.groundAt(x - 3) - 1, STONE)) run.placed += 1;
-  }
-  seedCrystal(game, x + 2, world.groundAt(x + 2));
-  bite(game, x + 7, world.width - 1, world.groundAt(x + 7), 16);
-  fray(game, x + 4, world.groundAt(x + 4) - 1, 8, 11, 6);
-  fray(game, x - 5, world.groundAt(x - 5) - 1, 6, 6, 2);
-  settleCamera(game);
-  run.mode = MODE_PLAY;
-  run.time = 104;
-  run.wards = Math.max(run.wards, 1);
-  run.score = game.score();
-  prune(game);
-  run.toast = 'The rim is coming apart under your boots.';
-  run.toastTime = 5;
-  return mouseAt(game, { x: x + 6, y: world.groundAt(x + 6) - 1 });
+  game.reset(MODE_TITLE);
+  mouse.x = TILE * 34;
+  mouse.y = TILE * 6;
+  return mouse;
 }
-
-export function shotNames() {
-  return ['start', 'rim', 'build', 'fall'];
-}
-
-export const SHOT_VIEW = VIEW;

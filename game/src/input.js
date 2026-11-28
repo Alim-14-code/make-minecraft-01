@@ -1,89 +1,124 @@
-// Keyboard and mouse. Held keys walk and jump; the pointer aims at a cell; the left button digs
-// and the right button builds while held; 1 to 6 (or the wheel) pick a block. One-shot presses
-// (start, pause, restart) are queued as bit flags and taken once by the loop.
+// Keyboard and mouse, read once per simulation step.
+//
+// The canvas is letterboxed by CSS, so pointer coordinates are mapped back through the element's
+// bounding box into the 1280 x 720 drawing space; the rest of the game never sees a CSS pixel.
+// Clicks are queued and handed out per step, so a fast click can never be swallowed by a long frame.
+
+const KEY_MOVE = {
+  KeyA: -1,
+  ArrowLeft: -1,
+  KeyD: 1,
+  ArrowRight: 1,
+};
 
 export const ACTION_CONFIRM = 1;
 export const ACTION_PAUSE = 2;
-export const ACTION_MUTE = 4;
 
 export function createInput(canvas, view) {
-  const held = new Set();
-  const mouse = { x: view.width / 2, y: view.height / 2, dig: false, place: false, inside: false };
-  let actions = 0;
+  const keys = new Set();
+  const pressed = new Set();
+  // `pressed` remembers which keys went down this frame; it is only read by flush() today, but
+  // keeping it here means a future action can ask "was this key fresh?" without new plumbing.
+  const mouse = { x: view.width / 2, y: view.height / 2, inside: false };
+  let clicks = { dig: false, place: false };
   let slot = -1;
-  let wheel = 0;
+  let confirm = false;
+  let pause = false;
+  let digHeld = false;
 
-  function aim(event) {
-    const box = canvas.getBoundingClientRect();
-    if (box.width === 0 || box.height === 0) return;
-    mouse.x = ((event.clientX - box.left) / box.width) * view.width;
-    mouse.y = ((event.clientY - box.top) / box.height) * view.height;
-    mouse.inside = mouse.x >= 0 && mouse.y >= 0 && mouse.x < view.width && mouse.y < view.height;
+  function toCanvas(event) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = view.width / Math.max(1, rect.width);
+    const scaleY = view.height / Math.max(1, rect.height);
+    mouse.x = (event.clientX - rect.left) * scaleX;
+    mouse.y = (event.clientY - rect.top) * scaleY;
   }
 
   window.addEventListener('keydown', (event) => {
     if (event.repeat) return;
-    if (event.code === 'Space' || event.code === 'Enter') actions |= ACTION_CONFIRM;
-    if (event.code === 'KeyP' || event.code === 'Escape') actions |= ACTION_PAUSE;
-    if (event.code === 'KeyM') actions |= ACTION_MUTE;
-    if (/^Digit[1-6]$/.test(event.code)) slot = Number(event.code.slice(5)) - 1;
-    held.add(event.code);
-    if (event.code.startsWith('Arrow') || event.code === 'Space') event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => held.delete(event.code));
-  window.addEventListener('blur', () => {
-    held.clear();
-    mouse.dig = false;
-    mouse.place = false;
-  });
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-  canvas.addEventListener('pointermove', aim);
-  canvas.addEventListener('pointerdown', (event) => {
-    aim(event);
-    if (event.button === 0) {
-      mouse.dig = true;
-      actions |= ACTION_CONFIRM;
+    keys.add(event.code);
+    pressed.add(event.code);
+    if (event.code === 'Enter' || event.code === 'Space') {
+      confirm = true;
+      event.preventDefault();
     }
-    if (event.button === 2) mouse.place = true;
+    if (event.code === 'Escape' || event.code === 'KeyP') pause = true;
+    if (event.code === 'KeyR') confirm = true;
+    const digit = Number.parseInt(event.code.replace('Digit', ''), 10);
+    if (Number.isInteger(digit) && digit >= 1 && digit <= 4) slot = digit - 1;
+    if (event.code === 'KeyF') clicks = { ...clicks, place: true };
+    if (event.code.startsWith('Arrow')) event.preventDefault();
+  });
+
+  window.addEventListener('keyup', (event) => {
+    keys.delete(event.code);
+  });
+
+  canvas.addEventListener('pointermove', (event) => {
+    toCanvas(event);
+    mouse.inside = true;
+  });
+  canvas.addEventListener('pointerleave', () => {
+    mouse.inside = false;
+  });
+
+  canvas.addEventListener('pointerdown', (event) => {
+    toCanvas(event);
+    mouse.inside = true;
     canvas.setPointerCapture?.(event.pointerId);
+    if (event.button === 0) {
+      clicks = { ...clicks, dig: true };
+      digHeld = true;
+    } else if (event.button === 2) {
+      clicks = { ...clicks, place: true };
+    }
+    confirm = true;
   });
+
   window.addEventListener('pointerup', (event) => {
-    if (event.button === 0) mouse.dig = false;
-    if (event.button === 2) mouse.place = false;
+    if (event.button === 0) digHeld = false;
   });
-  canvas.addEventListener('wheel', (event) => {
-    wheel += Math.sign(event.deltaY);
-    event.preventDefault();
-  }, { passive: false });
+
+  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+  window.addEventListener('blur', () => {
+    keys.clear();
+    digHeld = false;
+  });
 
   return {
-    mouse,
-    unlock() {},
     move() {
-      const left = held.has('KeyA') || held.has('ArrowLeft');
-      const right = held.has('KeyD') || held.has('ArrowRight');
-      return (right ? 1 : 0) - (left ? 1 : 0);
+      let move = 0;
+      for (const [code, dir] of Object.entries(KEY_MOVE)) if (keys.has(code)) move += dir;
+      return Math.max(-1, Math.min(1, move));
     },
-    jumpHeld() {
-      return held.has('KeyW') || held.has('ArrowUp') || held.has('Space');
+    jump() {
+      return keys.has('KeyW') || keys.has('ArrowUp') || keys.has('Space');
+    },
+    mouse,
+    /** Clicks since the last step: dig on the left button, place on the right (or F). */
+    takeClicks() {
+      const out = { ...clicks, dig: clicks.dig || digHeld };
+      clicks = { dig: false, place: false };
+      return out;
+    },
+    digHeld() {
+      return digHeld;
     },
     takeSlot() {
-      const taken = slot;
+      const s = slot;
       slot = -1;
-      return taken;
-    },
-    takeWheel() {
-      const taken = wheel;
-      wheel = 0;
-      return taken;
+      return s;
     },
     takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
+      const actions = (confirm ? ACTION_CONFIRM : 0) | (pause ? ACTION_PAUSE : 0);
+      confirm = false;
+      pause = false;
+      return actions;
     },
-    clearActions() {
-      actions = 0;
+    /** Forget any queued click and key press (used when a screen changes under the player). */
+    flush() {
+      clicks = { dig: false, place: false };
+      pressed.clear();
     },
   };
 }

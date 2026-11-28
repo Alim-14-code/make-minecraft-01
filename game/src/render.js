@@ -1,800 +1,643 @@
-// Drawing. A dusky sky with stars and far islets, the visible blocks in flat colours with their own
-// texture, cracks and crumble debris, the climber and their lamp, then the HUD (shards, score,
-// clock, isle integrity, hotbar) and the title, pause, win and lost cards over the world.
-import { AIR, BLOCKS, CRYSTAL, CRACK_MAX, GEM, HOTBAR, PLAYER, TILE, VIEW, WARD_RADIUS } from './config.js';
-import { MODE_LOST, MODE_PAUSED, MODE_PLAY, MODE_TITLE, MODE_WON } from './game.js';
-import { hashCell } from './random.js';
+// Everything the player sees, drawn with plain Canvas 2D calls: the void sky, the floating isle, the
+// cracks running down its rim, the miner, the particles, the HUD and the three screens.
+//
+// The world is exactly one screen, so the renderer never needs a camera. Only a small shake offset is
+// applied while blocks drop, and it is undone before the HUD is painted.
+import {
+  AIR,
+  BLOCKS,
+  CRYSTAL,
+  GEMS,
+  GRASS,
+  HOTBAR,
+  LEAVES,
+  SAND,
+  STONE,
+  TILE,
+  VIEW,
+  WOOD,
+} from './config.js';
+import { createRandom, hash2 } from './random.js';
+import { MODE_LOST, MODE_PLAY, MODE_TITLE, MODE_WON } from './game.js';
 
-const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
-const UI = '#e8f4f8';
-const ACCENT = '#63e6d6';
-const WARM = '#ff6f91';
+const FONT = 'system-ui, "Segoe UI", Roboto, sans-serif';
+const MONO = 'ui-monospace, "SFMono-Regular", Menlo, monospace';
 
-export function formatTime(seconds) {
-  const s = Math.floor(seconds);
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-}
-
-function roundRect(g, x, y, w, h, r) {
+function rounded(ctx, x, y, w, h, r) {
   const radius = Math.min(r, w / 2, h / 2);
-  g.beginPath();
-  g.moveTo(x + radius, y);
-  g.arcTo(x + w, y, x + w, y + h, radius);
-  g.arcTo(x + w, y + h, x, y + h, radius);
-  g.arcTo(x, y + h, x, y, radius);
-  g.arcTo(x, y, x + w, y, radius);
-  g.closePath();
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
 }
 
-function spaced(g, text, x, y, gap) {
-  const chars = [...text];
-  let width = 0;
-  for (const ch of chars) width += g.measureText(ch).width + gap;
-  width -= gap;
-  let cursor = x - width / 2;
-  for (const ch of chars) {
-    g.fillText(ch, cursor, y);
-    cursor += g.measureText(ch).width + gap;
-  }
+function formatTime(seconds) {
+  const whole = Math.max(0, Math.floor(seconds));
+  return `${String(Math.floor(whole / 60)).padStart(2, '0')}:${String(whole % 60).padStart(2, '0')}`;
 }
 
-function drawShard(g, cx, cy, r, filled, t = 0) {
-  g.save();
-  g.translate(cx, cy);
-  if (filled) {
-    g.shadowColor = WARM;
-    g.shadowBlur = 14;
-  }
-  g.beginPath();
-  g.moveTo(0, -r);
-  g.lineTo(r * 0.72, -r * 0.15);
-  g.lineTo(0, r);
-  g.lineTo(-r * 0.72, -r * 0.15);
-  g.closePath();
-  if (filled) {
-    const grad = g.createLinearGradient(-r, -r, r, r);
-    grad.addColorStop(0, '#ffc2d8');
-    grad.addColorStop(0.5, '#ff6f91');
-    grad.addColorStop(1, '#c8325f');
-    g.fillStyle = grad;
-  } else {
-    g.fillStyle = 'rgba(255,255,255,0.09)';
-  }
-  g.fill();
-  g.shadowBlur = 0;
-  g.strokeStyle = filled ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.22)';
-  g.lineWidth = 1.4;
-  g.stroke();
-  if (filled) {
-    g.beginPath();
-    g.moveTo(-r * 0.2, -r * 0.6);
-    g.lineTo(r * 0.3, -r * 0.05);
-    g.strokeStyle = 'rgba(255,255,255,0.55)';
-    g.lineWidth = 1;
-    g.stroke();
-    g.beginPath();
-    g.globalAlpha = 0.5 + Math.sin(t * 3) * 0.2;
-    g.arc(0, 0, r * 1.6, 0, Math.PI * 2);
-    g.strokeStyle = 'rgba(255,111,145,0.3)';
-    g.lineWidth = 1;
-    g.stroke();
-  }
-  g.restore();
+/** A tiny faceted gem, used in the HUD and on crystals. */
+function gemPath(ctx, cx, cy, size) {
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - size);
+  ctx.lineTo(cx + size * 0.8, cy - size * 0.15);
+  ctx.lineTo(cx + size * 0.42, cy + size);
+  ctx.lineTo(cx - size * 0.42, cy + size);
+  ctx.lineTo(cx - size * 0.8, cy - size * 0.15);
+  ctx.closePath();
 }
 
-export function createRenderer(canvas) {
+export function createRenderer(canvas, seed) {
+  const ctx = canvas.getContext('2d');
   canvas.width = VIEW.width;
   canvas.height = VIEW.height;
-  const g = canvas.getContext('2d', { alpha: false });
-  let clock = 0;
+  const rng = createRandom((seed ^ 0x6a09e667) >>> 0);
+  let time = 0;
 
-  const STAR = Array.from({ length: 150 }, (_, i) => ({
-    x: hashCell(i, 7, 11) * VIEW.width,
-    y: hashCell(i, 13, 5) * (VIEW.height * 0.78),
-    r: 0.6 + hashCell(i, 3, 9) * 1.5,
-    phase: hashCell(i, 17, 2) * Math.PI * 2,
-  }));
+  const stars = [];
+  for (let i = 0; i < 150; i += 1) {
+    stars.push({ x: rng.range(0, VIEW.width), y: rng.range(0, 430), r: rng.range(0.5, 1.9), phase: rng.range(0, 6.28), tint: rng.pick(['#e9e4ff', '#b8d7ff', '#ffd9ec']) });
+  }
+  const islands = [
+    { x: 170, y: 150, w: 150, h: 46, drift: 0.3 },
+    { x: 1050, y: 110, w: 190, h: 54, drift: 0.45 },
+    { x: 320, y: 250, w: 84, h: 26, drift: 0.22 },
+  ];
+  const sky = ctx.createLinearGradient(0, 0, 0, VIEW.height);
+  sky.addColorStop(0, '#090716');
+  sky.addColorStop(0.42, '#1b1330');
+  sky.addColorStop(0.72, '#2a1a44');
+  sky.addColorStop(1, '#0b0815');
+  const voidGlow = ctx.createRadialGradient(VIEW.width / 2, 700, 40, VIEW.width / 2, 700, 620);
+  voidGlow.addColorStop(0, 'rgba(122, 70, 190, 0.35)');
+  voidGlow.addColorStop(0.55, 'rgba(64, 34, 112, 0.12)');
+  voidGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
 
-  function drawSky(camera) {
-    const sky = g.createLinearGradient(0, 0, 0, VIEW.height);
-    sky.addColorStop(0, '#060818');
-    sky.addColorStop(0.38, '#151a3b');
-    sky.addColorStop(0.62, '#33243f');
-    sky.addColorStop(0.78, '#4d2c42');
-    sky.addColorStop(1, '#0a0812');
-    g.fillStyle = sky;
-    g.fillRect(0, 0, VIEW.width, VIEW.height);
-
-    // A pale ringed wanderer, far off.
-    const mx = VIEW.width * 0.8 - camera.x * 0.012;
-    const my = 150 - camera.y * 0.01;
-    g.save();
-    g.globalAlpha = 0.85;
-    const halo = g.createRadialGradient(mx, my, 8, mx, my, 110);
-    halo.addColorStop(0, 'rgba(190,205,255,0.22)');
-    halo.addColorStop(1, 'rgba(190,205,255,0)');
-    g.fillStyle = halo;
-    g.fillRect(mx - 120, my - 120, 240, 240);
-    g.fillStyle = '#cfd6f2';
-    g.beginPath();
-    g.arc(mx, my, 26, 0, Math.PI * 2);
-    g.fill();
-    g.fillStyle = 'rgba(120,130,175,0.35)';
-    g.beginPath();
-    g.arc(mx - 8, my - 6, 7, 0, Math.PI * 2);
-    g.arc(mx + 9, my + 8, 5, 0, Math.PI * 2);
-    g.fill();
-    g.strokeStyle = 'rgba(205,190,230,0.45)';
-    g.lineWidth = 3;
-    g.beginPath();
-    g.ellipse(mx, my, 52, 12, -0.28, 0, Math.PI * 2);
-    g.stroke();
-    g.restore();
-
-    // Stars, with a slow twinkle.
-    for (const star of STAR) {
-      const twinkle = 0.45 + 0.55 * Math.abs(Math.sin(clock * 0.9 + star.phase));
-      g.globalAlpha = twinkle * 0.85;
-      g.fillStyle = '#dbe6ff';
-      g.beginPath();
-      g.arc(star.x - camera.x * 0.02, star.y - camera.y * 0.02, star.r, 0, Math.PI * 2);
-      g.fill();
+  /** One block, with grain, a lit top edge and a dark underside. */
+  function drawBlock(x, y, block, tint = 1) {
+    const px = x * TILE;
+    const py = y * TILE;
+    const info = BLOCKS[block];
+    if (!info || info.color === null) return;
+    ctx.fillStyle = info.color;
+    ctx.fillRect(px, py, TILE, TILE);
+    if (block === STONE) {
+      // Deep stone shifts a shade per tile, so the keel reads as rock rather than one flat slab.
+      const shade = hash2(x, y, 77);
+      ctx.fillStyle = shade > 0.5 ? 'rgba(210, 220, 240, 0.05)' : 'rgba(18, 16, 32, 0.16)';
+      ctx.fillRect(px, py, TILE, TILE);
     }
-    g.globalAlpha = 1;
-
-    // Far islets: silhouettes that never quite leave the corner of the eye.
-    const far = [
-      { x: 140, y: 250, w: 150, h: 34, p: 0.06 },
-      { x: 980, y: 330, w: 210, h: 44, p: 0.1 },
-      { x: 620, y: 120, w: 110, h: 26, p: 0.04 },
-    ];
-    for (const isle of far) {
-      const sx = isle.x - camera.x * isle.p;
-      const sy = isle.y - camera.y * isle.p;
-      g.fillStyle = 'rgba(22,26,52,0.85)';
-      g.beginPath();
-      g.ellipse(sx, sy, isle.w, isle.h, 0, Math.PI, Math.PI * 2);
-      g.lineTo(sx - isle.w * 0.55, sy + isle.h * 0.9);
-      g.lineTo(sx, sy + isle.h * 0.2);
-      g.lineTo(sx + isle.w * 0.55, sy + isle.h * 0.9);
-      g.closePath();
-      g.fill();
-      g.fillStyle = 'rgba(52,68,96,0.6)';
-      g.fillRect(sx - isle.w, sy - 4, isle.w * 2, 4);
+    if (tint < 1) {
+      ctx.fillStyle = `rgba(8, 4, 18, ${1 - tint})`;
+      ctx.fillRect(px, py, TILE, TILE);
     }
 
-    // Haze that the isle floats in, and the Hollow below it.
-    const haze = g.createLinearGradient(0, VIEW.height * 0.55, 0, VIEW.height);
-    haze.addColorStop(0, 'rgba(12,10,26,0)');
-    haze.addColorStop(1, 'rgba(5,5,12,0.96)');
-    g.fillStyle = haze;
-    g.fillRect(0, VIEW.height * 0.55, VIEW.width, VIEW.height * 0.45);
+    if (block === GRASS) {
+      ctx.fillStyle = '#559b3d';
+      ctx.fillRect(px, py, TILE, TILE);
+      ctx.fillStyle = '#6fc356';
+      ctx.fillRect(px, py, TILE, 6);
+      ctx.fillStyle = '#8ada6a';
+      ctx.fillRect(px, py, TILE, 2);
+      // A few blades hanging off the lip of the grass.
+      for (let i = 0; i < 3; i += 1) {
+        const h = 3 + Math.floor(hash2(x, y, i) * 5);
+        const bx = px + 2 + Math.floor(hash2(x, y, i + 9) * (TILE - 5));
+        ctx.fillStyle = i === 0 ? '#6fc356' : '#4d8a37';
+        ctx.fillRect(bx, py + TILE - 2, 2, h - 2);
+      }
+    } else if (block === WOOD) {
+      ctx.fillStyle = '#6a452a';
+      ctx.fillRect(px + 2, py, TILE - 4, TILE);
+      ctx.fillStyle = '#8a5e39';
+      ctx.fillRect(px + 5, py, 3, TILE);
+      ctx.fillStyle = '#a97947';
+      ctx.fillRect(px + 11, py, 2, TILE);
+      ctx.fillStyle = '#4e301c';
+      ctx.fillRect(px + 2, py + 4 + Math.floor(hash2(x, y, 1) * 4), TILE - 4, 2);
+    } else if (block === LEAVES) {
+      for (let i = 0; i < 7; i += 1) {
+        const lx = px + hash2(x, y, i) * (TILE - 6);
+        const ly = py + hash2(x, y, i + 20) * (TILE - 6);
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(138, 214, 122, 0.55)' : 'rgba(20, 66, 34, 0.45)';
+        ctx.fillRect(lx, ly, 4, 3);
+      }
+    } else if (block === CRYSTAL) {
+      ctx.fillStyle = '#2b2b46';
+      ctx.fillRect(px, py, TILE, TILE);
+      const pulse = 0.75 + Math.sin(time * 3 + x * 0.7 + y) * 0.25;
+      ctx.save();
+      ctx.shadowColor = `rgba(92, 230, 220, ${0.55 * pulse})`;
+      ctx.shadowBlur = 14;
+      const grad = ctx.createLinearGradient(px, py, px + TILE, py + TILE);
+      grad.addColorStop(0, '#d8fffb');
+      grad.addColorStop(0.45, '#6ee9df');
+      grad.addColorStop(1, '#1f9db2');
+      ctx.fillStyle = grad;
+      gemPath(ctx, px + TILE / 2, py + TILE / 2, TILE * 0.42);
+      ctx.fill();
+      ctx.restore();
+      ctx.strokeStyle = 'rgba(236, 255, 255, 0.75)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(px + TILE / 2, py + 3);
+      ctx.lineTo(px + TILE / 2 - 1, py + TILE - 4);
+      ctx.stroke();
+    } else {
+      // Dirt, stone and sand: six grains apiece, deterministic from the tile position.
+      const grains = block === SAND ? 8 : 6;
+      for (let i = 0; i < grains; i += 1) {
+        const gx = px + 2 + Math.floor(hash2(x, y, i) * (TILE - 5));
+        const gy = py + 2 + Math.floor(hash2(x, y, i + 30) * (TILE - 5));
+        const shade = hash2(x, y, i + 60);
+        ctx.fillStyle = block === STONE
+          ? shade > 0.5 ? 'rgba(214, 220, 232, 0.22)' : 'rgba(36, 40, 52, 0.28)'
+          : block === SAND
+            ? shade > 0.5 ? 'rgba(255, 246, 205, 0.5)' : 'rgba(148, 120, 66, 0.32)'
+            : shade > 0.5 ? 'rgba(210, 160, 108, 0.35)' : 'rgba(60, 34, 18, 0.32)';
+        ctx.fillRect(gx, gy, 2 + (i % 2), 2);
+      }
+    }
+
+    // The bevel: light on top and left, dark on the bottom and right.
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+    ctx.fillRect(px, py, TILE, 1);
+    ctx.fillRect(px, py, 1, TILE);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+    ctx.fillRect(px, py + TILE - 1, TILE, 1);
+    ctx.fillRect(px + TILE - 1, py, 1, TILE);
   }
 
-  function drawBlock(x, y, id, sx, sy, time) {
-    const base = BLOCKS[id].color;
-    const n1 = hashCell(x, y, 1);
-    const n2 = hashCell(x, y, 2);
-    const n3 = hashCell(x, y, 3);
-    g.fillStyle = base;
-    g.fillRect(sx, sy, TILE, TILE);
-
-    if (id === 1) {
-      // Mossgrass: a bright crown with blades, loam showing at the foot of the tile.
-      g.fillStyle = '#8a5a3b';
-      g.fillRect(sx, sy + TILE * 0.62, TILE, TILE * 0.38);
-      g.fillStyle = '#74c46a';
-      g.fillRect(sx, sy, TILE, TILE * 0.44);
-      g.fillStyle = '#5cae57';
-      g.fillRect(sx, sy + TILE * 0.28, TILE, TILE * 0.2);
-      g.fillStyle = '#8ad47b';
-      for (let i = 0; i < 3; i += 1) {
-        const bx = sx + ((n1 * 17 + i * 11) % 28);
-        g.fillRect(bx, sy - 2, 2, 4);
-      }
-      g.fillStyle = 'rgba(40,28,20,0.25)';
-      g.fillRect(sx, sy + TILE * 0.58, TILE, 2);
-    } else if (id === 2) {
-      g.fillStyle = 'rgba(255,225,190,0.07)';
-      for (let i = 0; i < 3; i += 1) {
-        const ox = ((n1 * 31 + i * 13) % 26) + 2;
-        const oy = ((n2 * 29 + i * 9) % 26) + 3;
-        g.fillRect(sx + ox, sy + oy, 3, 2);
-      }
-    } else if (id === 3) {
-      g.fillStyle = 'rgba(255,255,255,0.07)';
-      g.fillRect(sx + 2 + n1 * 12, sy + 3 + n2 * 14, 10, 6);
-      g.fillStyle = 'rgba(20,26,36,0.25)';
-      g.fillRect(sx + 4 + n3 * 16, sy + 16 + n1 * 10, 8, 5);
-    } else if (id === 4) {
-      g.fillStyle = 'rgba(120,90,40,0.22)';
-      for (let i = 0; i < 4; i += 1) {
-        g.fillRect(sx + ((n1 * 33 + i * 9) % 28) + 2, sy + ((n2 * 37 + i * 7) % 28) + 2, 2, 2);
-      }
-    } else if (id === 5) {
-      g.fillStyle = 'rgba(55,35,18,0.35)';
-      g.fillRect(sx + 6, sy, 2, TILE);
-      g.fillRect(sx + 16, sy, 2, TILE);
-      g.fillRect(sx + 25, sy, 2, TILE);
-      g.fillStyle = 'rgba(220,170,110,0.18)';
-      g.fillRect(sx + 9, sy + 2, 5, TILE - 4);
-      g.fillRect(sx + 19, sy + 2, 4, TILE - 4);
-    } else if (id === 6) {
-      g.fillStyle = '#357a44';
-      g.beginPath();
-      g.arc(sx + 9 + n1 * 5, sy + 10, 9, 0, Math.PI * 2);
-      g.arc(sx + 22 - n2 * 4, sy + 14, 8, 0, Math.PI * 2);
-      g.arc(sx + 14, sy + 24, 8, 0, Math.PI * 2);
-      g.fill();
-      g.fillStyle = '#4fa45a';
-      g.beginPath();
-      g.arc(sx + 8 + n3 * 4, sy + 8, 5, 0, Math.PI * 2);
-      g.arc(sx + 22, sy + 21, 4, 0, Math.PI * 2);
-      g.fill();
-    } else if (id === CRYSTAL) {
-      g.fillStyle = '#123a4a';
-      g.fillRect(sx, sy, TILE, TILE);
-      g.save();
-      g.shadowColor = '#4fd8f0';
-      g.shadowBlur = 12;
-      g.fillStyle = '#57d9f2';
-      g.beginPath();
-      g.moveTo(sx + 6, sy + 26);
-      g.lineTo(sx + 12, sy + 4);
-      g.lineTo(sx + 18, sy + 16);
-      g.lineTo(sx + 24, sy + 2);
-      g.lineTo(sx + 27, sy + 26);
-      g.closePath();
-      g.fill();
-      g.shadowBlur = 0;
-      g.fillStyle = 'rgba(230,255,255,0.85)';
-      g.beginPath();
-      g.moveTo(sx + 12, sy + 4);
-      g.lineTo(sx + 18, sy + 16);
-      g.lineTo(sx + 14, sy + 24);
-      g.closePath();
-      g.fill();
-      g.restore();
-    } else if (id === GEM) {
-      g.fillStyle = 'rgba(30,16,34,0.55)';
-      g.fillRect(sx, sy, TILE, TILE);
-      const bob = Math.sin(time * 2.2 + x * 0.7) * 2;
-      g.save();
-      g.translate(sx + TILE / 2, sy + TILE / 2 + bob);
-      g.shadowColor = WARM;
-      g.shadowBlur = 18;
-      g.beginPath();
-      g.moveTo(0, -11);
-      g.lineTo(9, -2);
-      g.lineTo(0, 12);
-      g.lineTo(-9, -2);
-      g.closePath();
-      const grad = g.createLinearGradient(-9, -11, 9, 12);
-      grad.addColorStop(0, '#ffd1e0');
-      grad.addColorStop(0.45, '#ff6f91');
-      grad.addColorStop(1, '#a81f4d');
-      g.fillStyle = grad;
-      g.fill();
-      g.strokeStyle = 'rgba(255,255,255,0.9)';
-      g.lineWidth = 1.4;
-      g.stroke();
-      g.shadowBlur = 0;
-      g.beginPath();
-      g.moveTo(-3, -7);
-      g.lineTo(2, -1);
-      g.lineTo(-1, 6);
-      g.strokeStyle = 'rgba(255,255,255,0.55)';
-      g.lineWidth = 1;
-      g.stroke();
-      g.restore();
-      return;
+  function drawCrack(x, y, progress) {
+    const px = x * TILE;
+    const py = y * TILE;
+    ctx.strokeStyle = `rgba(16, 4, 24, ${0.6 + progress * 0.35})`;
+    ctx.lineWidth = 1.4 + progress * 1.6;
+    const seedA = hash2(x, y, 3);
+    ctx.beginPath();
+    ctx.moveTo(px + 2, py + 2 + seedA * 5);
+    let cx = px + 2;
+    let cy = py + 2 + seedA * 5;
+    for (let i = 0; i < 4; i += 1) {
+      cx += TILE / 4;
+      cy += (hash2(x, y, i + 11) - 0.5) * 9;
+      cy = Math.max(py + 1, Math.min(py + TILE - 1, cy));
+      ctx.lineTo(cx, cy);
     }
-
-    // A thin lit edge wherever a block meets the sky, so the isle reads as a shape.
-    if (hashCell(x, y, 5) > 0.15) {
-      g.fillStyle = 'rgba(255,255,255,0.06)';
-      g.fillRect(sx, sy, TILE, 2);
-    }
-    g.strokeStyle = 'rgba(8,10,18,0.18)';
-    g.lineWidth = 1;
-    g.strokeRect(sx + 0.5, sy + 0.5, TILE - 1, TILE - 1);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(214, 168, 255, ${0.35 + progress * 0.55})`;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    // A breath of glow makes a cell that is about to go unmistakable at a glance.
+    ctx.fillStyle = `rgba(186, 122, 255, ${0.08 + progress * 0.2})`;
+    ctx.fillRect(px + 1, py + 1, TILE - 2, TILE - 2);
   }
 
-  function drawCracks(world, x, y, sx, sy) {
-    const level = world.crackAt(x, y);
-    if (level <= 0) return;
-    // One deep fissure, then a second and third branch; at the last knock it glows hot.
-    g.lineCap = 'round';
-    g.strokeStyle = 'rgba(14,9,12,0.78)';
-    g.lineWidth = 2.2;
-    g.beginPath();
-    g.moveTo(sx + 6, sy + 2);
-    g.lineTo(sx + 13, sy + 11);
-    g.lineTo(sx + 10, sy + 19);
-    g.lineTo(sx + 17, sy + 30);
-    g.stroke();
-    if (level >= 2) {
-      g.lineWidth = 1.7;
-      g.beginPath();
-      g.moveTo(sx + 26, sy + 3);
-      g.lineTo(sx + 19, sy + 13);
-      g.lineTo(sx + 25, sy + 22);
-      g.stroke();
+  function drawPlayer(game) {
+    const { body } = game.player;
+    const px = body.x * TILE;
+    const py = body.y * TILE;
+    const w = body.width * TILE;
+    const h = body.height * TILE;
+    const walking = Math.sin(game.player.walkTime * 6) * 2;
+    const air = !body.onGround;
+
+    // The lamp glow that keeps the miner readable against the void.
+    const lamp = ctx.createRadialGradient(px + w / 2, py + h * 0.35, 2, px + w / 2, py + h * 0.4, 70);
+    lamp.addColorStop(0, 'rgba(255, 214, 150, 0.22)');
+    lamp.addColorStop(1, 'rgba(255, 214, 150, 0)');
+    ctx.fillStyle = lamp;
+    ctx.fillRect(px - 70, py - 50, w + 140, h + 100);
+
+    if (air) {
+      ctx.strokeStyle = 'rgba(190, 214, 255, 0.5)';
+      ctx.lineWidth = 1.5;
+      for (let i = 0; i < 3; i += 1) {
+        const sx = px + w * (0.2 + i * 0.28);
+        ctx.beginPath();
+        ctx.moveTo(sx, py - 6 - i * 5);
+        ctx.lineTo(sx, py - 18 - i * 5);
+        ctx.stroke();
+      }
     }
-    if (level >= CRACK_MAX) {
-      const pulse = 0.55 + Math.sin(clock * 4 + x) * 0.25;
-      g.strokeStyle = `rgba(255,107,87,${pulse})`;
-      g.lineWidth = 1.6;
-      g.beginPath();
-      g.moveTo(sx + 3, sy + 18);
-      g.lineTo(sx + 12, sy + 15);
-      g.lineTo(sx + 21, sy + 21);
-      g.lineTo(sx + 30, sy + 16);
-      g.stroke();
-      g.fillStyle = `rgba(255,120,90,${0.1 + pulse * 0.12})`;
-      g.fillRect(sx, sy, TILE, TILE);
-    }
-    g.strokeStyle = 'rgba(255,255,255,0.1)';
-    g.lineWidth = 0.8;
-    g.beginPath();
-    g.moveTo(sx + 7, sy + 3);
-    g.lineTo(sx + 14, sy + 12);
-    g.stroke();
-    g.lineCap = 'butt';
+
+    // Legs.
+    ctx.fillStyle = '#2c3350';
+    ctx.fillRect(px + 2, py + h - 7 + walking * 0.25, w * 0.4, 7);
+    ctx.fillRect(px + w - 2 - w * 0.4, py + h - 7 - walking * 0.25, w * 0.4, 7);
+    // Boots.
+    ctx.fillStyle = '#191c2c';
+    ctx.fillRect(px + 1, py + h - 2, w * 0.44, 2);
+    ctx.fillRect(px + w - 1 - w * 0.44, py + h - 2, w * 0.44, 2);
+    // Torso: a quilted teal coat.
+    ctx.fillStyle = '#2f7b76';
+    ctx.fillRect(px + 1, py + h * 0.36, w - 2, h * 0.42);
+    ctx.fillStyle = '#3f9d92';
+    ctx.fillRect(px + 2, py + h * 0.37, w - 4, 3);
+    ctx.fillStyle = 'rgba(18, 54, 58, 0.65)';
+    ctx.fillRect(px + w * 0.48, py + h * 0.36, 1.5, h * 0.42);
+    // Scarf.
+    ctx.fillStyle = '#e2794a';
+    ctx.fillRect(px + 1, py + h * 0.3, w - 2, 4);
+    ctx.fillRect(px + (body.facing > 0 ? w - 6 : 2), py + h * 0.32, 4, 6 + Math.abs(walking));
+    // Head.
+    ctx.fillStyle = '#e8c39a';
+    ctx.fillRect(px + 2, py + 1, w - 4, h * 0.26);
+    ctx.fillStyle = '#43301f';
+    ctx.fillRect(px + 2, py, w - 4, 3);
+    ctx.fillStyle = '#1c1822';
+    const eyeX = body.facing > 0 ? px + w - 7 : px + 3;
+    ctx.fillRect(eyeX, py + h * 0.13, 3, 2);
+    // Pick, held ahead of the body.
+    const pickX = body.facing > 0 ? px + w + 1 : px - 6;
+    ctx.strokeStyle = '#b9c4d6';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(pickX, py + h * 0.5);
+    ctx.lineTo(pickX + (body.facing > 0 ? 8 : -8), py + h * 0.28);
+    ctx.stroke();
+    ctx.strokeStyle = '#8b6a45';
+    ctx.beginPath();
+    ctx.moveTo(pickX, py + h * 0.62);
+    ctx.lineTo(pickX, py + h * 0.5);
+    ctx.stroke();
   }
 
   function drawWorld(game) {
-    const { world, camera } = game;
-    const x0 = Math.floor(camera.x / TILE) - 1;
-    const x1 = Math.ceil((camera.x + VIEW.width) / TILE) + 1;
-    const y0 = Math.floor(camera.y / TILE) - 1;
-    const y1 = Math.ceil((camera.y + VIEW.height) / TILE) + 1;
-
-    for (let y = y0; y <= y1; y += 1) {
-      for (let x = x0; x <= x1; x += 1) {
-        const id = world.get(x, y);
-        if (id === AIR) continue;
-        const sx = Math.round(x * TILE - camera.x);
-        const sy = Math.round(y * TILE - camera.y);
-        drawBlock(x, y, id, sx, sy, clock);
-        const depth = y - (world.state.surface[x] ?? y);
-        if (depth > 1 && id !== GEM) {
-          g.fillStyle = `rgba(4,6,15,${Math.min(0.46, depth * 0.023)})`;
-          g.fillRect(sx, sy, TILE, TILE);
-        }
+    const world = game.world;
+    for (let y = 0; y < world.height; y += 1) {
+      for (let x = 0; x < world.width; x += 1) {
+        const block = world.get(x, y);
+        if (block !== AIR) drawBlock(x, y, block);
       }
     }
-    for (let y = y0; y <= y1; y += 1) {
-      for (let x = x0; x <= x1; x += 1) {
-        if (world.crackAt(x, y) > 0) drawCracks(world, x, y, Math.round(x * TILE - camera.x), Math.round(y * TILE - camera.y));
+    // Rim cracks: first a dim fracture, then a wide gap as the cell gives way.
+    for (const [idx, crack] of world.cracks) {
+      const x = idx % world.width;
+      const y = Math.floor(idx / world.width);
+      if (crack.t < 0) continue;
+      const progress = Math.min(1, crack.t / crack.life);
+      drawCrack(x, y, progress);
+      if (progress > 0.45) {
+        ctx.fillStyle = `rgba(10, 4, 20, ${(progress - 0.45) * 0.9})`;
+        ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
+        ctx.strokeStyle = `rgba(190, 150, 255, ${progress * 0.55})`;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x * TILE + 0.5, y * TILE + 0.5, TILE - 1, TILE - 1);
       }
-    }
-
-    // Wards: a soft ring of held-together air around each placed crystal.
-    for (const ward of world.state.wards) {
-      const wx = (ward.x + 0.5) * TILE - camera.x;
-      const wy = (ward.y + 0.5) * TILE - camera.y;
-      if (wx < -WARD_RADIUS * TILE || wy < -WARD_RADIUS * TILE || wx > VIEW.width + WARD_RADIUS * TILE || wy > VIEW.height + WARD_RADIUS * TILE) continue;
-      const pulse = 0.55 + Math.sin(clock * 2.4) * 0.12;
-      const halo = g.createRadialGradient(wx, wy, TILE * 0.4, wx, wy, WARD_RADIUS * TILE);
-      halo.addColorStop(0, `rgba(99,230,214,${0.14 * pulse})`);
-      halo.addColorStop(1, 'rgba(99,230,214,0)');
-      g.fillStyle = halo;
-      g.beginPath();
-      g.arc(wx, wy, WARD_RADIUS * TILE, 0, Math.PI * 2);
-      g.fill();
-      g.setLineDash([6, 10]);
-      g.strokeStyle = `rgba(99,230,214,${0.35 * pulse})`;
-      g.lineWidth = 1.5;
-      g.beginPath();
-      g.arc(wx, wy, WARD_RADIUS * TILE, 0, Math.PI * 2);
-      g.stroke();
-      g.setLineDash([]);
     }
   }
 
   function drawParticles(game) {
-    const { camera, particles } = game;
-    for (const p of particles) {
-      const alpha = Math.max(0, Math.min(1, p.life / 0.6));
-      g.globalAlpha = alpha;
-      if (p.glow) {
-        g.shadowColor = p.color;
-        g.shadowBlur = 8;
+    for (const p of game.particles) {
+      const alpha = Math.max(0, Math.min(1, p.life / p.max));
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x * TILE - p.size / 2, p.y * TILE - p.size / 2, p.size, p.size);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /** The current rim face glows softly, so the danger is legible before it cracks. */
+  function drawRimWarnings(game) {
+    const world = game.world;
+    const pulse = 0.35 + Math.sin(time * 2.4) * 0.18;
+    const face = [world.rim.left, world.rim.left + 1, world.rim.left + 2, world.rim.right, world.rim.right - 1];
+    for (const x of face) {
+      for (let y = 0; y < world.height; y += 1) {
+        if (world.get(x, y) === AIR) continue;
+        const px = x * TILE;
+        ctx.fillStyle = `rgba(255, 96, 150, ${pulse * 0.18})`;
+        ctx.fillRect(px, y * TILE, TILE, TILE);
       }
-      g.fillStyle = p.color;
-      g.fillRect(p.x * TILE - camera.x, p.y * TILE - camera.y, p.size, p.size);
-      g.shadowBlur = 0;
     }
-    g.globalAlpha = 1;
   }
 
-  function drawClimber(game) {
-    const { player, camera } = game;
-    const b = player.body;
-    const px = b.x * TILE - camera.x;
-    const py = b.y * TILE - camera.y;
-    const w = PLAYER.width * TILE;
-    const h = PLAYER.height * TILE;
-    const facing = b.facing >= 0 ? 1 : -1;
-    const swing = Math.sin(b.walk) * 4;
-    const airborne = !b.onGround;
-
-    // The lamp's cone: the isle is dim, and the climber brings their own light.
-    g.save();
-    const beam = g.createLinearGradient(px + w / 2, py + 14, px + w / 2 + facing * 150, py + 40);
-    beam.addColorStop(0, 'rgba(255,226,150,0.16)');
-    beam.addColorStop(1, 'rgba(255,226,150,0)');
-    g.fillStyle = beam;
-    g.beginPath();
-    g.moveTo(px + w / 2, py + 12);
-    g.lineTo(px + w / 2 + facing * 170, py - 20);
-    g.lineTo(px + w / 2 + facing * 170, py + 96);
-    g.closePath();
-    g.fill();
-    g.restore();
-
-    g.save();
-    g.globalAlpha = 0.28;
-    g.fillStyle = '#000';
-    g.beginPath();
-    g.ellipse(px + w / 2, py + h + 2, w * 0.8, 5, 0, 0, Math.PI * 2);
-    g.fill();
-    g.restore();
-
-    // Falling fast: streaks of air left behind.
-    if (!b.onGround && b.vy > 6) {
-      g.save();
-      g.strokeStyle = 'rgba(210,235,255,0.3)';
-      g.lineWidth = 2;
-      for (let i = 0; i < 4; i += 1) {
-        const ox = (i - 1.5) * 9;
-        const len = 18 + Math.min(50, b.vy * 2.4) + i * 6;
-        g.beginPath();
-        g.moveTo(px + w / 2 + ox, py - 8 - i * 4);
-        g.lineTo(px + w / 2 + ox, py - 8 - i * 4 - len);
-        g.stroke();
-      }
-      g.restore();
+  function drawSky(game) {
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    ctx.fillStyle = voidGlow;
+    ctx.fillRect(0, 300, VIEW.width, VIEW.height - 300);
+    for (const s of stars) {
+      const twinkle = 0.45 + Math.sin(time * 1.6 + s.phase) * 0.35;
+      ctx.globalAlpha = twinkle;
+      ctx.fillStyle = s.tint;
+      ctx.fillRect(s.x, s.y, s.r, s.r);
     }
-
-    // Legs.
-    g.fillStyle = '#2e3a52';
-    const legY = py + h - 15;
-    g.fillRect(px + 3, legY + (airborne ? -2 : 0), 9, 15 + (airborne ? 2 : 0));
-    g.fillRect(px + w - 12, legY + (airborne ? 2 : 0), 9, 15 - (airborne ? 2 : 0));
-    g.fillStyle = '#141a26';
-    g.fillRect(px + 1, py + h - 4 + (airborne ? -2 : 0), 12, 4);
-    g.fillRect(px + w - 13, py + h - 4 + (airborne ? 2 : 0), 12, 4);
-    if (!airborne && Math.abs(b.vx) > 0.1) {
-      g.fillStyle = '#2e3a52';
-      g.fillRect(px + 3 + swing, legY, 9, 15);
+    ctx.globalAlpha = 1;
+    // Distant isles drifting in the dark, well behind the one being stood on.
+    for (const isle of islands) {
+      const bob = Math.sin(time * isle.drift + isle.x) * 4;
+      ctx.fillStyle = 'rgba(38, 28, 60, 0.85)';
+      ctx.beginPath();
+      ctx.moveTo(isle.x, isle.y + bob);
+      ctx.lineTo(isle.x + isle.w, isle.y + bob);
+      ctx.lineTo(isle.x + isle.w * 0.62, isle.y + bob + isle.h);
+      ctx.lineTo(isle.x + isle.w * 0.3, isle.y + bob + isle.h * 0.55);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = 'rgba(86, 68, 122, 0.5)';
+      ctx.fillRect(isle.x, isle.y + bob, isle.w, 2);
     }
-
-    // Torso, backpack, arms.
-    g.fillStyle = '#e07b3c';
-    roundRect(g, px + 2, py + 14, w - 4, h - 28, 5);
-    g.fill();
-    g.fillStyle = '#f2a15c';
-    g.fillRect(px + 5, py + 17, 5, h - 34);
-    g.fillStyle = '#4d5a6e';
-    roundRect(g, px + (facing > 0 ? 1 : w - 9), py + 19, 8, 18, 3);
-    g.fill();
-    g.fillStyle = '#f0c9a0';
-    g.fillRect(px + (facing > 0 ? w - 7 : 2), py + 22, 5, 14);
-    g.fillStyle = '#d8a97c';
-    g.fillRect(px + (facing > 0 ? w - 7 : 2), py + 31, 5, 5);
-
-    // Head, helmet, lamp.
-    g.fillStyle = '#f0c9a0';
-    g.beginPath();
-    g.arc(px + w / 2, py + 10, 9, 0, Math.PI * 2);
-    g.fill();
-    g.fillStyle = '#f2c14e';
-    g.beginPath();
-    g.arc(px + w / 2, py + 7, 10, Math.PI, Math.PI * 2);
-    g.fill();
-    g.fillRect(px + w / 2 - 11, py + 6, 22, 3);
-    g.fillStyle = '#ffe9a3';
-    g.beginPath();
-    g.arc(px + w / 2 + facing * 8, py + 8, 2.6, 0, Math.PI * 2);
-    g.fill();
-    g.fillStyle = '#1d2330';
-    g.fillRect(px + w / 2 - 2 + facing * 3, py + 12, 2.4, 3);
-    g.restore();
-  }
-
-  function drawAim(game, mouse) {
-    if (!mouse.inside) return;
-    const cell = game.cellAt(mouse.x, mouse.y);
-    const reachable = game.player.reaches(cell.x, cell.y);
-    const sx = Math.round(cell.x * TILE - game.camera.x);
-    const sy = Math.round(cell.y * TILE - game.camera.y);
-    const cracked = game.world.crackAt(cell.x, cell.y) > 0;
-    g.save();
-    g.strokeStyle = reachable ? (cracked ? 'rgba(255,150,120,0.95)' : 'rgba(235,255,250,0.85)') : 'rgba(255,255,255,0.2)';
-    g.lineWidth = 2;
-    const c = 8;
-    g.beginPath();
-    g.moveTo(sx + 2, sy + c);
-    g.lineTo(sx + 2, sy + 2);
-    g.lineTo(sx + c, sy + 2);
-    g.moveTo(sx + TILE - c, sy + 2);
-    g.lineTo(sx + TILE - 2, sy + 2);
-    g.lineTo(sx + TILE - 2, sy + c);
-    g.moveTo(sx + TILE - 2, sy + TILE - c);
-    g.lineTo(sx + TILE - 2, sy + TILE - 2);
-    g.lineTo(sx + TILE - c, sy + TILE - 2);
-    g.moveTo(sx + c, sy + TILE - 2);
-    g.lineTo(sx + 2, sy + TILE - 2);
-    g.lineTo(sx + 2, sy + TILE - c);
-    g.stroke();
-    g.restore();
-  }
-
-  function panel(x, y, w, h) {
-    g.fillStyle = 'rgba(7,11,22,0.62)';
-    roundRect(g, x, y, w, h, 10);
-    g.fill();
-    g.strokeStyle = 'rgba(150,220,230,0.16)';
-    g.lineWidth = 1;
-    g.stroke();
+    // Embers rising out of the void under the isle.
+    for (let i = 0; i < 26; i += 1) {
+      const speed = 8 + (i % 5) * 4;
+      const ex = 60 + ((i * 197 + time * 6) % (VIEW.width - 120));
+      const ey = VIEW.height - ((time * speed + i * 53) % (VIEW.height - 180));
+      const alpha = 0.06 + (i % 3) * 0.05;
+      ctx.fillStyle = `rgba(168, 126, 255, ${alpha})`;
+      ctx.fillRect(ex, ey, 2, 2);
+    }
+    // The eclipse moon behind the title, a quiet bit of scenery.
+    ctx.fillStyle = 'rgba(214, 196, 255, 0.1)';
+    ctx.beginPath();
+    ctx.arc(VIEW.width * 0.8, 150, 74, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(9, 7, 22, 0.9)';
+    ctx.beginPath();
+    ctx.arc(VIEW.width * 0.8 - 26, 138, 66, 0, Math.PI * 2);
+    ctx.fill();
   }
 
   function drawHud(game) {
     const { run } = game;
-    panel(18, 16, 300, 94);
-    g.textAlign = 'left';
-    g.font = `600 12px ${FONT}`;
-    g.fillStyle = 'rgba(190,225,235,0.75)';
-    g.fillText('SHARDS', 34, 38);
-    for (let i = 0; i < 6; i += 1) drawShard(g, 96 + i * 30, 34, 9, i < run.gems, clock);
-    g.font = `700 13px ${FONT}`;
-    g.fillStyle = ACCENT;
-    g.fillText(`${run.gems} / 6`, 282, 39);
-    g.font = `600 12px ${FONT}`;
-    g.fillStyle = 'rgba(190,225,235,0.75)';
-    g.fillText('SCORE', 34, 62);
-    g.font = `700 24px ${FONT}`;
-    g.fillStyle = '#ffffff';
-    g.fillText(String(run.score).padStart(5, '0'), 34, 88);
-    g.font = `500 11px ${FONT}`;
-    g.fillStyle = 'rgba(190,225,235,0.55)';
-    g.fillText(`DIG ${run.dug}   BUILT ${run.placed}   WARDS ${run.wards}`, 148, 88);
+    // Gem count.
+    ctx.save();
+    rounded(ctx, 20, 18, 178, 52, 12);
+    ctx.fillStyle = 'rgba(12, 9, 26, 0.72)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(120, 220, 214, 0.28)';
+    ctx.stroke();
+    const glow = 0.7 + (run.pulse > 0 ? Math.abs(Math.sin(run.pulse * 12)) * 0.3 : 0);
+    ctx.shadowColor = 'rgba(92, 230, 222, 0.7)';
+    ctx.shadowBlur = run.pulse > 0 ? 16 : 6;
+    ctx.fillStyle = `rgba(92, 230, 222, ${glow})`;
+    gemPath(ctx, 48, 44, 11);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#eaf6ff';
+    ctx.font = `700 22px ${MONO}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${run.gems} / ${GEMS}`, 68, 45);
+    ctx.font = `600 9px ${FONT}`;
+    ctx.fillStyle = 'rgba(168, 190, 214, 0.8)';
+    ctx.letterSpacing = '1.6px';
+    ctx.fillText('CRYSTALS', 69, 60);
+    ctx.letterSpacing = '0px';
 
-    panel(VIEW.width - 300, 16, 282, 94);
-    g.textAlign = 'right';
-    g.font = `600 12px ${FONT}`;
-    g.fillStyle = 'rgba(190,225,235,0.75)';
-    g.fillText('TIME', VIEW.width - 36, 38);
-    g.font = `700 24px ${FONT}`;
-    g.fillStyle = '#ffffff';
-    g.fillText(formatTime(run.time), VIEW.width - 36, 62);
-    const integrity = game.integrity();
-    const barX = VIEW.width - 266;
-    const barW = 200;
-    g.font = `600 11px ${FONT}`;
-    g.fillStyle = 'rgba(190,225,235,0.7)';
-    g.fillText(`ISLE ${Math.round(integrity * 100)}%`, VIEW.width - 266, 84);
-    g.textAlign = 'left';
-    g.fillStyle = 'rgba(255,255,255,0.12)';
-    roundRect(g, barX, 92, barW, 8, 4);
-    g.fill();
-    const hue = 8 + integrity * 120;
-    g.fillStyle = `hsl(${hue} 72% 55%)`;
-    roundRect(g, barX, 92, Math.max(6, barW * integrity), 8, 4);
-    g.fill();
+    // Timer, centred.
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(232, 240, 255, 0.95)';
+    ctx.font = `700 30px ${MONO}`;
+    ctx.fillText(formatTime(run.time), VIEW.width / 2, 40);
+    ctx.font = `600 9px ${FONT}`;
+    ctx.fillStyle = 'rgba(168, 190, 214, 0.7)';
+    ctx.letterSpacing = '2.4px';
+    ctx.fillText('RIMHOLD', VIEW.width / 2, 60);
+    ctx.letterSpacing = '0px';
 
-    // Hotbar.
-    const size = 58;
+    // The rim meter: how much of the isle has already gone.
+    const erosion = game.world.erosionFraction();
+    const barW = 190;
+    rounded(ctx, VIEW.width / 2 - barW / 2, 70, barW, 5, 3);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+    ctx.fill();
+    rounded(ctx, VIEW.width / 2 - barW / 2, 70, Math.max(3, barW * erosion), 5, 3);
+    ctx.fillStyle = erosion > 0.55 ? '#ff6d95' : '#b07dff';
+    ctx.fill();
+
+    // Score.
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(232, 240, 255, 0.95)';
+    ctx.font = `700 24px ${MONO}`;
+    ctx.fillText(String(run.score), VIEW.width - 24, 40);
+    ctx.font = `600 9px ${FONT}`;
+    ctx.fillStyle = 'rgba(168, 190, 214, 0.7)';
+    ctx.letterSpacing = '2px';
+    ctx.fillText('SCORE', VIEW.width - 24, 60);
+    ctx.letterSpacing = '0px';
+
+    drawHotbar(game);
+    drawCrosshair(game);
+    ctx.restore();
+  }
+
+  function drawHotbar(game) {
+    const { run } = game;
+    const slotW = 62;
     const gap = 8;
-    const total = HOTBAR.length * size + (HOTBAR.length - 1) * gap;
-    const hx = VIEW.width / 2 - total / 2;
-    const hy = VIEW.height - size - 22;
-    HOTBAR.forEach((id, i) => {
-      const x = hx + i * (size + gap);
-      const selected = i === run.slot;
-      g.fillStyle = selected ? 'rgba(20,40,54,0.9)' : 'rgba(7,11,22,0.68)';
-      roundRect(g, x, hy - (selected ? 5 : 0), size, size, 9);
-      g.fill();
-      g.strokeStyle = selected ? 'rgba(99,230,214,0.95)' : 'rgba(150,220,230,0.16)';
-      g.lineWidth = selected ? 2.4 : 1;
-      g.stroke();
-      // A little block swatch, drawn like the world's.
-      g.save();
-      g.translate(x + size / 2 - 16, hy - (selected ? 5 : 0) + 9);
-      g.fillStyle = BLOCKS[id].color;
-      g.fillRect(0, 0, 32, 32);
-      if (id === CRYSTAL) {
-        g.fillStyle = 'rgba(230,255,255,0.8)';
-        g.beginPath();
-        g.moveTo(6, 26);
-        g.lineTo(12, 4);
-        g.lineTo(20, 18);
-        g.lineTo(26, 3);
-        g.lineTo(27, 26);
-        g.closePath();
-        g.fill();
-      } else {
-        g.fillStyle = 'rgba(0,0,0,0.18)';
-        g.fillRect(0, 0, 32, 5);
-        g.fillStyle = 'rgba(255,255,255,0.13)';
-        g.fillRect(4, 9, 9, 6);
-      }
-      g.restore();
-      g.font = `700 11px ${FONT}`;
-      g.fillStyle = 'rgba(220,245,250,0.7)';
-      g.textAlign = 'left';
-      g.fillText(String(i + 1), x + 7, hy - (selected ? 5 : 0) + 15);
-      const count = run.carried[id] ?? 0;
-      g.font = `700 14px ${FONT}`;
-      g.fillStyle = count > 0 ? '#ffffff' : 'rgba(255,255,255,0.28)';
-      g.textAlign = 'right';
-      g.fillText(String(count), x + size - 7, hy - (selected ? 5 : 0) + size - 7);
+    const total = HOTBAR.length * slotW + (HOTBAR.length - 1) * gap;
+    const x0 = VIEW.width / 2 - total / 2;
+    const y0 = VIEW.height - 84;
+    HOTBAR.forEach((block, i) => {
+      const x = x0 + i * (slotW + gap);
+      const selected = i === run.hotbar;
+      rounded(ctx, x, y0, slotW, 56, 9);
+      ctx.fillStyle = selected ? 'rgba(40, 92, 96, 0.92)' : 'rgba(14, 11, 28, 0.78)';
+      ctx.fill();
+      ctx.strokeStyle = selected ? 'rgba(122, 240, 226, 0.9)' : 'rgba(150, 160, 200, 0.22)';
+      ctx.lineWidth = selected ? 2 : 1;
+      ctx.stroke();
+      const info = BLOCKS[block];
+      ctx.fillStyle = info.color;
+      rounded(ctx, x + 12, y0 + 9, 22, 22, 3);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+      ctx.fillRect(x + 12, y0 + 9, 22, 4);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = 'rgba(238, 244, 255, 0.96)';
+      ctx.font = `700 14px ${MONO}`;
+      ctx.textAlign = 'right';
+      ctx.fillText(String(run.inventory[block] ?? 0), x + slotW - 8, y0 + 28);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = selected ? 'rgba(190, 255, 248, 0.95)' : 'rgba(170, 182, 210, 0.75)';
+      ctx.font = `600 10px ${FONT}`;
+      ctx.fillText(info.name.toUpperCase(), x + slotW / 2, y0 + 47);
+      ctx.fillStyle = 'rgba(180, 194, 220, 0.5)';
+      ctx.font = `600 9px ${MONO}`;
+      ctx.fillText(String(i + 1), x + 9, y0 + 14);
     });
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = 'rgba(168, 186, 212, 0.6)';
+    ctx.font = `600 11px ${FONT}`;
+    ctx.fillText('LEFT CLICK mine   ·   RIGHT CLICK or F place   ·   1-4 pick block', VIEW.width / 2, VIEW.height - 22);
+  }
 
-    // Toast, fading after a couple of seconds.
-    if (run.toastTime > 0 && run.toast) {
-      const alpha = Math.min(1, run.toastTime * 1.4);
-      g.globalAlpha = alpha;
-      g.font = `600 17px ${FONT}`;
-      g.textAlign = 'center';
-      const w = g.measureText(run.toast).width + 40;
-      g.fillStyle = 'rgba(7,11,22,0.78)';
-      roundRect(g, VIEW.width / 2 - w / 2, 124, w, 40, 20);
-      g.fill();
-      g.fillStyle = '#eafffb';
-      g.fillText(run.toast, VIEW.width / 2, 150);
-      g.globalAlpha = 1;
+  function drawCrosshair(game) {
+    const { mouse } = game;
+    if (!mouse || !mouse.inside) return;
+    const tx = Math.floor(mouse.x / TILE);
+    const ty = Math.floor(mouse.y / TILE);
+    const reachable = game.player.inReach(tx, ty);
+    const solid = game.world.isSolid(tx, ty);
+    const px = tx * TILE;
+    const py = ty * TILE;
+    ctx.strokeStyle = reachable ? (solid ? 'rgba(255, 224, 150, 0.95)' : 'rgba(140, 245, 220, 0.8)') : 'rgba(255, 120, 150, 0.5)';
+    ctx.lineWidth = 1.5;
+    const c = 5;
+    for (const [dx, dy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      const cx = px + dx * TILE;
+      const cy = py + dy * TILE;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + (dy === 0 ? c : -c) * 0);
+      ctx.lineTo(cx, cy);
+      ctx.lineTo(cx + (dx === 0 ? c : -c), cy);
+      ctx.stroke();
+    }
+    if (solid && reachable) {
+      ctx.strokeStyle = 'rgba(255, 224, 150, 0.35)';
+      ctx.strokeRect(px + 0.5, py + 0.5, TILE - 1, TILE - 1);
     }
   }
 
-  function vignette(strength = 0.5) {
-    const v = g.createRadialGradient(VIEW.width / 2, VIEW.height / 2, VIEW.height * 0.35, VIEW.width / 2, VIEW.height / 2, VIEW.height * 0.9);
-    v.addColorStop(0, 'rgba(0,0,0,0)');
-    v.addColorStop(1, `rgba(0,0,0,${strength})`);
-    g.fillStyle = v;
-    g.fillRect(0, 0, VIEW.width, VIEW.height);
+  function drawMessage(run) {
+    if (run.messageT <= 0 || run.message === '') return;
+    const alpha = Math.min(1, run.messageT / 0.5);
+    ctx.globalAlpha = alpha;
+    ctx.textAlign = 'center';
+    ctx.font = `600 15px ${FONT}`;
+    const width = ctx.measureText(run.message).width + 36;
+    rounded(ctx, VIEW.width / 2 - width / 2, VIEW.height - 128, width, 32, 16);
+    ctx.fillStyle = 'rgba(10, 8, 22, 0.82)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(140, 210, 220, 0.3)';
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(226, 240, 255, 0.95)';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(run.message, VIEW.width / 2, VIEW.height - 112);
+    ctx.textBaseline = 'alphabetic';
+    ctx.globalAlpha = 1;
   }
 
-  function drawCard(game) {
+  function drawTitle(game) {
+    ctx.fillStyle = 'rgba(6, 4, 14, 0.58)';
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    const float = Math.sin(time * 1.2) * 4;
+    ctx.textAlign = 'center';
+    ctx.save();
+    ctx.letterSpacing = '14px';
+    ctx.font = `800 92px ${FONT}`;
+    ctx.shadowColor = 'rgba(120, 240, 230, 0.45)';
+    ctx.shadowBlur = 32;
+    ctx.fillStyle = '#f2fbff';
+    ctx.fillText('RIMHOLD', VIEW.width / 2 + 7, 236 + float);
+    ctx.restore();
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(160, 240, 230, 0.85)';
+    ctx.font = `500 18px ${FONT}`;
+    ctx.letterSpacing = '3px';
+    ctx.fillText('THE ISLE THAT EATS ITS OWN EDGE', VIEW.width / 2, 272 + float);
+    ctx.letterSpacing = '0px';
+
+    rounded(ctx, VIEW.width / 2 - 300, 312 + float, 600, 186, 16);
+    ctx.fillStyle = 'rgba(12, 9, 26, 0.78)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(120, 200, 220, 0.24)';
+    ctx.stroke();
+    ctx.font = `500 15px ${FONT}`;
+    ctx.fillStyle = 'rgba(212, 226, 244, 0.92)';
+    ctx.fillText('Dig out the six crystals before the rim gives way beneath you.', VIEW.width / 2, 348 + float);
+    ctx.fillStyle = 'rgba(168, 190, 214, 0.85)';
+    ctx.font = `500 13px ${FONT}`;
+    ctx.fillText('WASD or arrows to move   ·   SPACE to jump   ·   LEFT CLICK to mine', VIEW.width / 2, 384 + float);
+    ctx.fillText('RIGHT CLICK or F to place   ·   1-4 to pick a block   ·   R to restart', VIEW.width / 2, 408 + float);
+
+    const blink = 0.55 + Math.sin(time * 3) * 0.45;
+    ctx.fillStyle = `rgba(126, 246, 230, ${blink})`;
+    ctx.font = `700 17px ${FONT}`;
+    ctx.letterSpacing = '2px';
+    ctx.fillText('CLICK OR PRESS ENTER TO DIG IN', VIEW.width / 2, 462 + float);
+    ctx.letterSpacing = '0px';
+    ctx.fillStyle = 'rgba(255, 120, 150, 0.8)';
+    ctx.font = `600 11px ${FONT}`;
+    ctx.fillText('THE CRACKS START IN FIVE SECONDS', VIEW.width / 2, 484 + float);
+    if (game.run.best > 0) {
+      ctx.fillStyle = 'rgba(180, 198, 224, 0.7)';
+      ctx.font = `600 12px ${MONO}`;
+      ctx.fillText(`BEST ${game.run.best}`, VIEW.width / 2, 546 + float);
+    }
+  }
+
+  function drawEnd(game, won) {
     const { run } = game;
-    const cx = VIEW.width / 2;
+    ctx.fillStyle = won ? 'rgba(6, 14, 16, 0.6)' : 'rgba(8, 3, 16, 0.52)';
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    // The card sits high so the isle, and the body falling past it, stay in view underneath.
+    const top = 88;
+    rounded(ctx, VIEW.width / 2 - 280, top, 560, 226, 18);
+    ctx.fillStyle = 'rgba(10, 8, 22, 0.9)';
+    ctx.fill();
+    ctx.strokeStyle = won ? 'rgba(120, 246, 214, 0.5)' : 'rgba(255, 110, 150, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = won ? '#8ff5dc' : '#ff9ab6';
+    ctx.font = `800 46px ${FONT}`;
+    ctx.letterSpacing = '6px';
+    ctx.fillText(won ? 'ISLE SECURED' : 'THE VOID TOOK YOU', VIEW.width / 2, top + 74);
+    ctx.letterSpacing = '0px';
+    ctx.fillStyle = 'rgba(214, 226, 244, 0.9)';
+    ctx.font = `500 15px ${FONT}`;
+    ctx.fillText(won ? 'All six crystals are yours, and the rim did not get you.' : 'The edge let go. The isle keeps its crystals.', VIEW.width / 2, top + 108);
+
+    ctx.font = `700 26px ${MONO}`;
+    ctx.fillStyle = '#eaf6ff';
+    ctx.fillText(`CRYSTALS ${run.gems}/${GEMS}   TIME ${formatTime(run.time)}   SCORE ${run.score}`, VIEW.width / 2, top + 154);
+    const blink = 0.55 + Math.sin(time * 3) * 0.45;
+    ctx.fillStyle = `rgba(126, 246, 230, ${blink})`;
+    ctx.font = `700 15px ${FONT}`;
+    ctx.letterSpacing = '2px';
+    ctx.fillText('PRESS R OR ENTER TO RISE AGAIN', VIEW.width / 2, top + 194);
+    ctx.letterSpacing = '0px';
+  }
+
+  function draw(game, mouse) {
+    time += 1 / 60;
+    game.mouse = mouse;
+    const { run } = game;
+    const shake = run.shake;
+    const sx = shake > 0 ? (Math.random() - 0.5) * shake * 22 : 0;
+    const sy = shake > 0 ? (Math.random() - 0.5) * shake * 22 : 0;
+
+    drawSky(game);
+    ctx.save();
+    ctx.translate(sx, sy);
+    drawWorld(game);
+    drawRimWarnings(game);
+    drawParticles(game);
+    drawPlayer(game);
+    ctx.restore();
+
+    // A soft vignette pins the eye to the middle of the isle.
+    const vignette = ctx.createRadialGradient(VIEW.width / 2, VIEW.height / 2, 260, VIEW.width / 2, VIEW.height / 2, 780);
+    vignette.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    vignette.addColorStop(1, 'rgba(3, 2, 10, 0.6)');
+    ctx.fillStyle = vignette;
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
 
     if (run.mode === MODE_TITLE) {
-      // A left-hand scrim keeps the type readable while the isle's torn edge stays visible.
-      const scrim = g.createLinearGradient(0, 0, 1100, 0);
-      scrim.addColorStop(0, 'rgba(4,7,16,0.92)');
-      scrim.addColorStop(0.42, 'rgba(4,7,16,0.82)');
-      scrim.addColorStop(0.72, 'rgba(4,7,16,0.34)');
-      scrim.addColorStop(1, 'rgba(4,7,16,0.02)');
-      g.fillStyle = scrim;
-      g.fillRect(0, 0, VIEW.width, VIEW.height);
-
-      g.textAlign = 'left';
-      g.letterSpacing = '12px';
-      g.font = `800 94px ${FONT}`;
-      const grad = g.createLinearGradient(70, 0, 660, 0);
-      grad.addColorStop(0, '#7ff0e0');
-      grad.addColorStop(0.55, '#eafffb');
-      grad.addColorStop(1, '#ff8fae');
-      g.fillStyle = grad;
-      g.shadowColor = 'rgba(99,230,214,0.4)';
-      g.shadowBlur = 30;
-      g.fillText('RIMHOLD', 68, 206);
-      g.letterSpacing = '0px';
-      g.shadowBlur = 0;
-
-      g.font = `500 21px ${FONT}`;
-      g.fillStyle = 'rgba(226,244,250,0.88)';
-      g.fillText('A floating isle that eats its own rim.', 74, 250);
-      g.font = `500 15px ${FONT}`;
-      g.fillStyle = 'rgba(190,225,235,0.6)';
-      g.fillText('Six shards are buried below. The edge is already giving way.', 74, 278);
-
-      panel(64, 308, 556, 204);
-      g.font = `600 12px ${FONT}`;
-      g.fillStyle = ACCENT;
-      g.fillText('HOW TO HOLD ON', 88, 334);
-      const rows = [
-        ['A / D', 'walk'],
-        ['W / Space', 'jump'],
-        ['Left click', 'mine a block'],
-        ['Right click', 'set one down'],
-        ['1 – 6 or wheel', 'choose a block'],
-      ];
-      rows.forEach(([key, doing], i) => {
-        const y = 362 + i * 27;
-        g.font = `600 14px ${FONT}`;
-        g.fillStyle = '#ffffff';
-        g.fillText(key, 92, y);
-        g.font = `500 14px ${FONT}`;
-        g.fillStyle = 'rgba(210,235,242,0.78)';
-        g.fillText(doing, 262, y);
-      });
-
-      g.font = `600 14px ${FONT}`;
-      g.fillStyle = 'rgba(255,170,190,0.96)';
-      g.fillText('Blocks you set down are mortared: they never crack.', 74, 550);
-      g.font = `500 14px ${FONT}`;
-      g.fillStyle = 'rgba(190,225,235,0.7)';
-      g.fillText('The isle\'s own body does. A placed crystal wards the rim.', 74, 574);
-
-      const pulse = 0.62 + Math.sin(clock * 2.6) * 0.28;
-      g.globalAlpha = pulse;
-      g.font = `700 20px ${FONT}`;
-      g.fillStyle = '#eafffb';
-      g.fillText('PRESS SPACE OR CLICK TO STEP ONTO THE ISLE', 74, 632);
-      g.globalAlpha = 1;
-      if (run.best > 0) {
-        g.font = `600 13px ${FONT}`;
-        g.fillStyle = 'rgba(190,225,235,0.6)';
-        g.fillText(`BEST SCORE ${String(run.best).padStart(5, '0')}`, 74, 662);
-      }
+      drawTitle(game);
     } else {
-      g.fillStyle = 'rgba(5,8,18,0.62)';
-      g.fillRect(0, 0, VIEW.width, VIEW.height);
-      if (run.mode === MODE_PAUSED) {
-      g.textAlign = 'center';
-      g.font = `800 64px ${FONT}`;
-      g.fillStyle = '#eafffb';
-      g.fillText('HELD', cx, 300);
-      g.font = `500 20px ${FONT}`;
-      g.fillStyle = 'rgba(220,240,246,0.8)';
-      g.fillText('The rim waits while you breathe.', cx, 344);
-      g.font = `700 18px ${FONT}`;
-      g.fillStyle = ACCENT;
-      g.fillText('PRESS P OR SPACE TO GO ON', cx, 404);
-    } else if (run.mode === MODE_WON) {
-      drawShard(g, cx, 196, 30, true, clock);
-      g.textAlign = 'center';
-      g.font = `800 60px ${FONT}`;
-      g.fillStyle = '#b9f7ea';
-      g.fillText('THE ISLE HELD', cx, 284);
-      g.font = `500 20px ${FONT}`;
-      g.fillStyle = 'rgba(226,244,250,0.85)';
-      g.fillText('All six shards, and still ground beneath your boots.', cx, 324);
-      g.font = `700 40px ${FONT}`;
-      g.fillStyle = '#ffffff';
-      g.fillText(String(run.score).padStart(5, '0'), cx, 386);
-      g.font = `500 15px ${FONT}`;
-      g.fillStyle = 'rgba(190,225,235,0.7)';
-      g.fillText(`${formatTime(run.time)} on the isle   ·   ${run.dug} blocks mined   ·   ${run.placed} set down   ·   ${run.wards} wards`, cx, 418);
-      g.font = `700 20px ${FONT}`;
-      g.fillStyle = ACCENT;
-      g.fillText('PRESS SPACE FOR A NEW ISLE', cx, 478);
-    } else if (run.mode === MODE_LOST) {
-      g.textAlign = 'center';
-      g.font = `800 58px ${FONT}`;
-      g.fillStyle = '#ffb3c4';
-      g.fillText('THE VOID TOOK YOU', cx, 268);
-      g.font = `500 20px ${FONT}`;
-      g.fillStyle = 'rgba(226,244,250,0.85)';
-      g.fillText(run.cause || 'You fell into the Hollow', cx, 308);
-      g.font = `700 40px ${FONT}`;
-      g.fillStyle = '#ffffff';
-      g.fillText(String(run.score).padStart(5, '0'), cx, 372);
-      g.font = `500 15px ${FONT}`;
-      g.fillStyle = 'rgba(190,225,235,0.7)';
-      g.fillText(`${run.gems} of 6 shards in ${formatTime(run.time)}   ·   isle ${Math.round(game.integrity() * 100)}% intact`, cx, 404);
-      g.font = `700 20px ${FONT}`;
-      g.fillStyle = ACCENT;
-      g.fillText('PRESS SPACE TO TRY AGAIN', cx, 464);
+      drawHud(game);
+      drawMessage(run);
+      if (run.mode === MODE_WON) drawEnd(game, true);
+      if (run.mode === MODE_LOST) drawEnd(game, false);
+      if (run.mode === MODE_PLAY && game.world.erosionFraction() > 0.6) {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = `rgba(255, 110, 150, ${0.4 + Math.sin(time * 4) * 0.2})`;
+        ctx.font = `700 12px ${FONT}`;
+        ctx.letterSpacing = '3px';
+        ctx.fillText('THE RIM IS GOING', VIEW.width / 2, 112);
+        ctx.letterSpacing = '0px';
       }
     }
-  }
-
-  /** Paint one whole frame. */
-  function draw(game, mouse) {
-    clock = performance.now() / 1000;
-    drawSky(game.camera);
-    drawWorld(game);
-    drawParticles(game);
-    drawClimber(game);
-    if (game.run.mode === MODE_PLAY || game.run.mode === MODE_PAUSED) drawAim(game, mouse);
-    vignette(game.run.mode === MODE_PLAY ? 0.45 : 0.6);
-    if (game.run.mode !== MODE_TITLE) drawHud(game);
-    if (game.run.mode !== MODE_PLAY) drawCard(game);
   }
 
   return { draw };
